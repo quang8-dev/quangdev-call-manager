@@ -1,0 +1,222 @@
+package com.quangdev.callmanager
+
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.util.Base64
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Google Drive qua OAuth 2.0 PKCE, phạm vi drive.file (chỉ file do app tạo).
+ * Cần OAuth Client ID loại Android do chủ tài khoản tự tạo trong Google Cloud
+ * (hướng dẫn trong app); app không nhúng credential nào.
+ */
+object Drive {
+    const val REDIRECT = "com.quangdev.callmanager:/oauth2redirect"
+    private const val SCOPE = "https://www.googleapis.com/auth/drive.file"
+
+    fun authIntent(store: Store): Intent? {
+        val clientId = store.getStr("driveClientId").trim()
+        if (clientId.isEmpty()) return null
+        val verifier = Base64.encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) },
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        store.setStr("pkceVerifier", verifier)
+        val challenge = Base64.encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val url = "https://accounts.google.com/o/oauth2/v2/auth" +
+            "?client_id=${enc(clientId)}&redirect_uri=${enc(REDIRECT)}" +
+            "&response_type=code&scope=${enc(SCOPE)}&code_challenge=$challenge" +
+            "&code_challenge_method=S256&access_type=offline&prompt=consent"
+        return Intent(Intent.ACTION_VIEW, Uri.parse(url))
+    }
+
+    fun handleRedirect(store: Store, uri: Uri): String {
+        val code = uri.getQueryParameter("code") ?: return "Google không trả mã đăng nhập."
+        val clientId = store.getStr("driveClientId").trim()
+        val body = "code=${enc(code)}&client_id=${enc(clientId)}" +
+            "&redirect_uri=${enc(REDIRECT)}&grant_type=authorization_code" +
+            "&code_verifier=${enc(store.getStr("pkceVerifier"))}"
+        val resp = postForm("https://oauth2.googleapis.com/token", body)
+        val json = JSONObject(resp)
+        val access = json.optString("access_token")
+        if (access.isEmpty()) return "Đăng nhập Drive thất bại: ${json.optString("error_description", resp.take(200))}"
+        store.setStr("driveAccessEnc", Crypto.encrypt(access))
+        json.optString("refresh_token").takeIf { it.isNotEmpty() }
+            ?.let { store.setStr("driveRefreshEnc", Crypto.encrypt(it)) }
+        store.setStr("driveTokenExpiry", (System.currentTimeMillis() + json.optLong("expires_in", 3600) * 1000).toString())
+        store.setBool("driveConnected", true)
+        return "Đã kết nối Google Drive."
+    }
+
+    private fun accessToken(store: Store): String {
+        val expiry = store.getStr("driveTokenExpiry").toLongOrNull() ?: 0
+        val current = Crypto.decrypt(store.getStr("driveAccessEnc"))
+        if (current.isNotEmpty() && System.currentTimeMillis() < expiry - 60000) return current
+        val refresh = Crypto.decrypt(store.getStr("driveRefreshEnc"))
+        if (refresh.isEmpty()) return current
+        val body = "client_id=${enc(store.getStr("driveClientId").trim())}" +
+            "&refresh_token=${enc(refresh)}&grant_type=refresh_token"
+        val json = JSONObject(postForm("https://oauth2.googleapis.com/token", body))
+        val access = json.optString("access_token")
+        if (access.isNotEmpty()) {
+            store.setStr("driveAccessEnc", Crypto.encrypt(access))
+            store.setStr("driveTokenExpiry",
+                (System.currentTimeMillis() + json.optLong("expires_in", 3600) * 1000).toString())
+            return access
+        }
+        return ""
+    }
+
+    fun disconnect(store: Store) {
+        store.remove("driveAccessEnc"); store.remove("driveRefreshEnc")
+        store.setBool("driveConnected", false)
+    }
+
+    /** Tải một bản ghi lên Drive: thư mục QuangDev Call Manager/<nhân viên>/<tháng>. */
+    fun upload(store: Store, r: CallRecord): String {
+        val token = accessToken(store)
+        if (token.isEmpty()) throw IllegalStateException("Chưa kết nối Google Drive hoặc phiên đã hết hạn")
+        val file = File(r.filePath)
+        if (!file.exists()) throw IllegalStateException("File trên máy không còn")
+        val root = ensureFolder(token, "QuangDev Call Manager", null)
+        val empFolder = ensureFolder(token, r.employeeName.ifEmpty { "Chưa gán nhân viên" }, root)
+        val monthFolder = ensureFolder(token, Fmt.month(r.startedAt), empFolder)
+        val name = Fmt.driveFileName(r)
+        val mime = if (r.kind == "video") "video/mp4" else "audio/mp4"
+        // Khởi tạo phiên tải resumable
+        val meta = JSONObject().apply {
+            put("name", name); put("parents", org.json.JSONArray().put(monthFolder))
+            put("description", "QuangDev Call Manager · ${r.app} · ${r.contact} ${r.number} · ${Fmt.dateTime(r.startedAt)}")
+        }
+        val conn = URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
+            .openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        conn.setRequestProperty("X-Upload-Content-Type", mime)
+        conn.setRequestProperty("X-Upload-Content-Length", file.length().toString())
+        conn.doOutput = true
+        conn.outputStream.use { it.write(meta.toString().toByteArray(Charsets.UTF_8)) }
+        if (conn.responseCode !in 200..299)
+            throw IllegalStateException("Drive từ chối tạo phiên tải (${conn.responseCode}): ${readErr(conn)}")
+        val session = conn.getHeaderField("Location")
+            ?: throw IllegalStateException("Drive không trả địa chỉ phiên tải")
+        val up = URL(session).openConnection() as HttpURLConnection
+        up.requestMethod = "PUT"
+        up.setRequestProperty("Content-Type", mime)
+        up.setFixedLengthStreamingMode(file.length())
+        up.doOutput = true
+        file.inputStream().use { input -> up.outputStream.use { out -> input.copyTo(out, 64 * 1024) } }
+        if (up.responseCode !in 200..299)
+            throw IllegalStateException("Tải lên Drive lỗi (${up.responseCode}): ${readErr(up)}")
+        val id = JSONObject(up.inputStream.bufferedReader().readText()).optString("id")
+        if (id.isEmpty()) throw IllegalStateException("Drive không trả mã file")
+        return id
+    }
+
+    private fun ensureFolder(token: String, name: String, parent: String?): String {
+        val q = "name = '${name.replace("'", "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false" +
+            if (parent != null) " and '$parent' in parents" else ""
+        val listUrl = "https://www.googleapis.com/drive/v3/files?q=${enc(q)}&fields=files(id,name)&spaces=drive"
+        val conn = URL(listUrl).openConnection() as HttpURLConnection
+        conn.setRequestProperty("Authorization", "Bearer $token")
+        if (conn.responseCode in 200..299) {
+            val files = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("files")
+            if (files != null && files.length() > 0) return files.getJSONObject(0).getString("id")
+        }
+        val meta = JSONObject().apply {
+            put("name", name); put("mimeType", "application/vnd.google-apps.folder")
+            if (parent != null) put("parents", org.json.JSONArray().put(parent))
+        }
+        val create = URL("https://www.googleapis.com/drive/v3/files").openConnection() as HttpURLConnection
+        create.requestMethod = "POST"
+        create.setRequestProperty("Authorization", "Bearer $token")
+        create.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        create.doOutput = true
+        create.outputStream.use { it.write(meta.toString().toByteArray(Charsets.UTF_8)) }
+        if (create.responseCode !in 200..299)
+            throw IllegalStateException("Không tạo được thư mục Drive '$name' (${create.responseCode})")
+        return JSONObject(create.inputStream.bufferedReader().readText()).getString("id")
+    }
+
+    fun isWifi(ctx: Context): Boolean {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+    }
+
+    /** Tải mọi bản ghi đang chờ/lỗi. Trả (thành công, thất bại). */
+    fun uploadPending(ctx: Context): Pair<Int, Int> {
+        val store = Store(ctx)
+        if (!store.getBool("driveConnected", false)) return 0 to 0
+        var ok = 0; var fail = 0
+        for (r in store.records().filter { it.uploadState in listOf("pending", "error") && it.filePath.isNotEmpty() }) {
+            r.uploadState = "uploading"; store.updateRecord(r)
+            try {
+                r.driveFileId = upload(store, r)
+                r.uploadState = "uploaded"; r.uploadedAt = System.currentTimeMillis(); r.uploadError = ""
+                ok++
+            } catch (e: Exception) {
+                r.uploadState = "error"; r.uploadError = e.message ?: "Lỗi không rõ"; fail++
+            }
+            store.updateRecord(r)
+        }
+        store.cleanupRetention()
+        return ok to fail
+    }
+
+    private fun postForm(url: String, body: String): String {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+        conn.doOutput = true
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
+        return stream?.bufferedReader()?.readText() ?: "{}"
+    }
+    private fun readErr(conn: HttpURLConnection): String =
+        try { conn.errorStream?.bufferedReader()?.readText()?.take(300) ?: "" } catch (_: Exception) { "" }
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+}
+
+/** Việc nền: chỉ chạy khi có mạng không giới hạn (Wi-Fi), tải Drive + dọn bản cũ. */
+class DriveUploadJob : JobService() {
+    override fun onStartJob(params: JobParameters): Boolean {
+        Thread {
+            try { Drive.uploadPending(this) } catch (_: Exception) {}
+            jobFinished(params, false)
+        }.start()
+        return true
+    }
+    override fun onStopJob(params: JobParameters) = true
+
+    companion object {
+        fun schedule(ctx: Context) {
+            val store = Store(ctx)
+            if (!store.getBool("autoUploadWifi", true)) return
+            val js = ctx.getSystemService(JobScheduler::class.java)
+            val job = JobInfo.Builder(2001, ComponentName(ctx, DriveUploadJob::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
+                .setPersisted(true)
+                .setPeriodic(60 * 60 * 1000L)
+                .build()
+            js.schedule(job)
+        }
+    }
+}
