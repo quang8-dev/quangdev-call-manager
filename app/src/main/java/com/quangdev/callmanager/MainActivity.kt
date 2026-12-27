@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private var period = "week"
     private var player: MediaPlayer? = null
     private var micTestRecorder: Mp3Recorder? = null
+    private var adminUnlocked = false
     private var micTestFile: File? = null
     private val io = Executors.newSingleThreadExecutor()
 
@@ -277,7 +278,10 @@ class MainActivity : Activity() {
             }
         }
         try { DriveUploadJob.schedule(this) } catch (_: Exception) {}
-        io.execute { try { RecorderService.syncCallLog(this) } catch (_: Throwable) {} }
+        io.execute {
+            try { RecorderService.syncCallLog(this) } catch (_: Throwable) {}
+            try { Alerts.runCheck(this) } catch (_: Throwable) {}
+        }
         try { render() } catch (e: Throwable) {
             try { CrashLog.write(this, "Vẽ màn hình chính", e) } catch (_: Exception) {}
             showErrorScreen(e)
@@ -296,7 +300,7 @@ class MainActivity : Activity() {
         }
         header.addView(tv("📞 QuangDev Call Manager", 20f, Color.WHITE, true))
         val emp = store.deviceEmployee()
-        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.3 nội bộ · ghi âm MP3",
+        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.4 nội bộ · ghi âm MP3",
             13f, Color.rgb(180, 200, 230)))
         root.addView(header)
 
@@ -350,7 +354,17 @@ class MainActivity : Activity() {
         control.addView(switchRow("Dịch vụ theo dõi cuộc gọi",
             "Luôn hiện thông báo đang theo dõi; tắt là không ghi tự động",
             store.getBool("monitorEnabled", true)) { v ->
+            if (!v && store.hasAdminPin() && !adminUnlocked) {
+                requireAdmin("tắt theo dõi/ghi âm") {
+                    store.setBool("monitorEnabled", false)
+                    stopService(Intent(this, RecorderService::class.java))
+                    Audit.log(store, "Tắt theo dõi/ghi âm")
+                    render()
+                }
+                render(); return@switchRow
+            }
             store.setBool("monitorEnabled", v)
+            Audit.log(store, if (v) "Bật theo dõi/ghi âm" else "Tắt theo dõi/ghi âm")
             if (v) try { RecorderService.start(this) } catch (_: Exception) {}
             else stopService(Intent(this, RecorderService::class.java))
         })
@@ -701,7 +715,7 @@ class MainActivity : Activity() {
         content.addView(frow)
 
         val q = Fmt.noAccent(searchQuery.trim())
-        val list = store.records().filter { r ->
+        val list = store.activeRecords().filter { r ->
             (filterApp == "Tất cả" || r.app == filterApp) &&
             (filterEmployee == "Tất cả" || r.employeeName == filterEmployee) &&
             (filterSentiment == "Tất cả" || Crm.sentimentOf(r) == filterSentiment) &&
@@ -709,6 +723,33 @@ class MainActivity : Activity() {
         }
         content.addView(tv("${list.size} bản ghi", 14f, muted, true))
         if (list.isEmpty()) content.addView(tv("Chưa có bản ghi nào khớp. Kiểm tra quyền và bật theo dõi ở Tổng quan.", 14f, muted))
+        val trashed = store.trashedRecords()
+        if (trashed.isNotEmpty()) {
+            val tc = card()
+            tc.addView(tv("🗑 Thùng rác (${trashed.size})", 15f, navy, true))
+            for (tr in trashed.take(20)) {
+                tc.addView(tv("${tr.contact.ifEmpty { tr.number }} · ${tr.app} · xoá ${Fmt.dateTime(tr.deletedAt)}", 13f, muted))
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                row.addView(btn("Khôi phục") {
+                    tr.deletedAt = 0; store.updateRecord(tr)
+                    Audit.log(store, "Khôi phục bản ghi", "${tr.app} ${tr.contact}")
+                    render()
+                })
+                row.addView(btn("Xoá hẳn", danger = true) {
+                    val purge = {
+                        if (tr.filePath.isNotEmpty()) File(tr.filePath).delete()
+                        if (tr.mp3Path.isNotEmpty()) File(tr.mp3Path).delete()
+                        store.deleteRecord(tr.id)
+                        Audit.log(store, "Xoá hẳn bản ghi", "${tr.app} ${tr.contact} ${tr.number}")
+                        render()
+                    }
+                    if (store.hasAdminPin() && !adminUnlocked) requireAdmin("xoá hẳn bản ghi") { purge() }
+                    else purge()
+                })
+                tc.addView(row)
+            }
+            content.addView(tc)
+        }
         for (r in list.take(200)) {
             val c = card()
             val icon = when (r.kind) { "video" -> "🎥"; "log" -> "📋"; else -> "🎙" }
@@ -745,11 +786,15 @@ class MainActivity : Activity() {
         val tag = input("Thẻ khách hàng (VD: khách VIP, bảo hành)", r.tag)
         val note = input("Ghi chú", r.note, multi = true)
         layout.addView(contact); layout.addView(number); layout.addView(tag); layout.addView(note)
-        if (r.transcript.isNotEmpty() || r.summary.isNotEmpty()) {
+        if (r.transcript.isNotEmpty() || r.summary.isNotEmpty() || r.aiReview.isNotEmpty()) {
             layout.addView(tv("🤖 Tóm tắt AI", 15f, navy, true))
             layout.addView(tv(r.summary.ifEmpty { "(chưa có)" }, 14f))
             layout.addView(tv("Văn bản cuộc gọi", 15f, navy, true))
             layout.addView(tv(r.transcript.take(4000), 14f))
+            if (r.aiScore >= 0 || r.aiReview.isNotEmpty()) {
+                layout.addView(tv("🏆 Điểm AI chấm cuộc gọi: ${if (r.aiScore >= 0) "${r.aiScore}/10" else "chưa có"}", 15f, navy, true))
+                layout.addView(tv(r.aiReview.take(3000), 14f))
+            }
         }
         val scroll = ScrollView(this).apply { addView(layout) }
         val dialog = AlertDialog.Builder(this).setView(scroll)
@@ -769,8 +814,9 @@ class MainActivity : Activity() {
                 toast("Đang xử lý AI, chờ một chút…")
                 io.execute {
                     try {
-                        val (transcript, summary) = Ai.transcribeAndSummarize(store, r)
-                        r.transcript = transcript; r.summary = summary
+                        val res = Ai.analyzeCall(store, r)
+                        r.transcript = res.transcript; r.summary = res.summary
+                        r.aiScore = res.score; r.aiReview = res.review
                         store.updateRecord(r)
                         runOnUiThread { toast("Đã có văn bản + tóm tắt"); dialog.dismiss(); render() }
                     } catch (e: Exception) {
@@ -836,9 +882,15 @@ class MainActivity : Activity() {
             r.important = !r.important; store.updateRecord(r); dialog.dismiss(); render()
         })
         actions.addView(btn("🗑 Xoá bản ghi", danger = true) {
-            confirm("Xoá bản ghi?", "Xoá cả file trên máy và thông tin bản ghi này? Bản đã tải lên Drive vẫn còn trên Drive.", "Xoá") {
-                if (r.filePath.isNotEmpty()) File(r.filePath).delete()
-                store.deleteRecord(r.id); dialog.dismiss(); toast("Đã xoá"); render()
+            val doDelete = {
+                r.deletedAt = System.currentTimeMillis()
+                store.updateRecord(r)
+                Audit.log(store, "Xoá bản ghi vào thùng rác", "${r.app} ${r.contact} ${r.number}")
+                dialog.dismiss(); toast("Đã đưa vào thùng rác (khôi phục được trong mục Bản ghi)"); render()
+            }
+            confirm("Xoá bản ghi?", "Bản ghi vào thùng rác 30 ngày, khôi phục được. Xoá hẳn cần PIN quản trị nếu đã đặt.", "Xoá") {
+                if (store.hasAdminPin() && !adminUnlocked) requireAdmin("xoá bản ghi") { doDelete() }
+                else doDelete()
             }
         })
         layout.addView(actions)
@@ -960,6 +1012,127 @@ class MainActivity : Activity() {
                 }
                 store.saveEmployees(list); toast("Đã lưu nhân viên"); render()
             }.setNegativeButton("Huỷ", null).show()
+    }
+
+    // ---------- PIN quản trị / chống tắt ghi âm ----------
+    private fun requireAdmin(action: String, onOk: () -> Unit) {
+        if (!store.hasAdminPin() || adminUnlocked) { onOk(); return }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+        }
+        val pin = input("PIN quản trị", password = true)
+        layout.addView(pin)
+        AlertDialog.Builder(this).setTitle("🔒 Cần PIN quản trị")
+            .setMessage("Thao tác \"$action\" bị khoá bởi PIN quản trị.")
+            .setView(layout)
+            .setPositiveButton("Mở khoá") { _, _ ->
+                if (store.checkAdminPin(pin.text.toString().trim())) {
+                    adminUnlocked = true
+                    Audit.log(store, "Mở khoá quản trị", action)
+                    onOk()
+                } else {
+                    Audit.log(store, "Nhập sai PIN quản trị", action)
+                    toast("Sai PIN quản trị")
+                }
+            }.setNegativeButton("Huỷ", null).show()
+    }
+
+    private fun adminAlertsCard(): View {
+        val c = card()
+        c.addView(tv("🛡 Quản trị, cảnh báo & chống tắt ghi âm", 17f, navy, true))
+        c.addView(tv(if (store.hasAdminPin())
+            "Đã đặt PIN quản trị: tắt ghi âm/xoá bản ghi/đổi cài đặt nhạy cảm phải nhập PIN."
+            else "Chưa đặt PIN quản trị. Đặt PIN riêng (khác PIN mở app) để nhân viên không tắt ghi âm/xoá bản ghi được.",
+            14f, muted))
+        val arow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        arow.addView(btn(if (store.hasAdminPin()) "Đổi PIN quản trị" else "Đặt PIN quản trị", primary = true) {
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+            }
+            val p1 = input("PIN quản trị mới 4–8 số", password = true)
+            val p2 = input("Nhập lại PIN quản trị", password = true)
+            layout.addView(p1); layout.addView(p2)
+            AlertDialog.Builder(this).setTitle("PIN quản trị").setView(layout)
+                .setPositiveButton("Lưu") { _, _ ->
+                    val p = p1.text.toString().trim()
+                    when {
+                        p.length !in 4..8 || !p.all { it.isDigit() } -> toast("PIN phải là 4–8 chữ số")
+                        p != p2.text.toString().trim() -> toast("Hai lần nhập chưa khớp")
+                        store.hasAdminPin() && !adminUnlocked ->
+                            requireAdmin("đổi PIN quản trị") {
+                                store.setAdminPin(p); Audit.log(store, "Đổi PIN quản trị"); toast("Đã đổi PIN quản trị")
+                            }
+                        else -> {
+                            store.setAdminPin(p); adminUnlocked = true
+                            Audit.log(store, "Đặt PIN quản trị"); toast("Đã đặt PIN quản trị"); render()
+                        }
+                    }
+                }.setNegativeButton("Huỷ", null).show()
+        })
+        arow.addView(btn("📋 Nhật ký thao tác") {
+            val entries = Audit.entries(store).take(100)
+            val text = if (entries.isEmpty()) "Chưa có thao tác nào được ghi."
+                else entries.joinToString("\n") { "${Fmt.dateTime(it.first)} · ${it.second} ${it.third}" }
+            AlertDialog.Builder(this).setTitle("Nhật ký thao tác")
+                .setMessage(text.take(12000))
+                .setPositiveButton("Đóng", null).show()
+        })
+        c.addView(arow)
+
+        c.addView(switchRow("Cảnh báo quản trị tự động",
+            "Lâu không gọi, gọi nhỡ chưa gọi lại, sắp hết dung lượng, chưa tải Drive",
+            store.getBool("alertsEnabled", false)) { store.setBool("alertsEnabled", it) })
+        val idleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        idleRow.addView(tv("Cảnh báo nếu không gọi quá (giờ): ", 14f))
+        val idleInput = input("4", store.getInt("alertIdleHours", 4).toString(), numeric = true)
+        idleInput.layoutParams = LinearLayout.LayoutParams(dp(80), ViewGroup.LayoutParams.WRAP_CONTENT)
+        idleRow.addView(idleInput)
+        idleRow.addView(btn("Lưu") {
+            store.setInt("alertIdleHours", idleInput.text.toString().toIntOrNull() ?: 4)
+            toast("Đã lưu ngưỡng cảnh báo")
+        })
+        c.addView(idleRow)
+        val tgToken = input("Telegram bot token (từ @BotFather)")
+        val tgChat = input("Telegram chat ID nhận cảnh báo", store.getStr("telegramChatId"))
+        c.addView(tgToken); c.addView(tgChat)
+        c.addView(tv(if (Crypto.decrypt(store.getStr("telegramTokenEnc")).isNotEmpty())
+            "Đã có bot token (lưu mã hoá)" else "Chưa có bot token", 13f, muted))
+        val smtpUser = input("Email gửi cảnh báo (Gmail)", store.getStr("smtpUser"))
+        val smtpPass = input("Mật khẩu ứng dụng Gmail (app password)")
+        val alertTo = input("Email nhận cảnh báo", store.getStr("alertEmailTo"))
+        c.addView(smtpUser); c.addView(smtpPass); c.addView(alertTo)
+        val brow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        brow.addView(btn("Lưu cảnh báo", primary = true) {
+            if (tgToken.text.toString().trim().isNotEmpty())
+                store.setStr("telegramTokenEnc", Crypto.encrypt(tgToken.text.toString().trim()))
+            store.setStr("telegramChatId", tgChat.text.toString().trim())
+            store.setStr("smtpUser", smtpUser.text.toString().trim())
+            if (smtpPass.text.toString().trim().isNotEmpty())
+                store.setStr("smtpPassEnc", Crypto.encrypt(smtpPass.text.toString().trim()))
+            store.setStr("alertEmailTo", alertTo.text.toString().trim())
+            Audit.log(store, "Cập nhật cấu hình cảnh báo")
+            toast("Đã lưu cấu hình cảnh báo (token/mật khẩu mã hoá)"); render()
+        })
+        brow.addView(btn("Gửi cảnh báo thử") {
+            toast("Đang kiểm tra và gửi cảnh báo…")
+            io.execute {
+                val msg = try { Alerts.runCheck(this, force = true) }
+                    catch (e: Exception) { "Cảnh báo lỗi: ${e.message}" }
+                runOnUiThread { toast(msg) }
+            }
+        })
+        c.addView(brow)
+
+        c.addView(tv("🚫 Từ/cụm từ cấm khi gọi khách (AI kiểm tra)", 15f, navy, true))
+        val forbidden = input("Cách nhau dấu phẩy",
+            store.getStr("forbiddenWords",
+                "cam kết 100%, đảm bảo chắc chắn, rẻ nhất thị trường, không cần hợp đồng"), multi = true)
+        c.addView(forbidden)
+        c.addView(btn("Lưu danh sách từ cấm") {
+            store.setStr("forbiddenWords", forbidden.text.toString().trim())
+            toast("Đã lưu danh sách từ cấm")
+        })
+        return c
     }
 
     // ---------- CRM khách hàng ----------
@@ -1465,6 +1638,7 @@ class MainActivity : Activity() {
             toast("Đã lưu model")
         })
         content.addView(ai)
+        content.addView(adminAlertsCard())
     }
 
     private fun signingSha1(): String = try {

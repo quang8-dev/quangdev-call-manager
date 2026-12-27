@@ -40,7 +40,11 @@ data class CallRecord(
     var localDeleted: Boolean = false,
     var mp3Path: String = "",          // file MP3 đi kèm (video) hoặc chính file ghi âm
     var bitrateKbps: Int = 0,
-    var audioInfo: String = ""         // nguồn âm thanh/mức tín hiệu khi ghi
+    var audioInfo: String = "",        // nguồn âm thanh/mức tín hiệu khi ghi
+    var aiScore: Int = -1,             // điểm AI chấm cuộc gọi 0..10, -1 chưa chấm
+    var aiReview: String = "",         // nhận xét AI: điểm mạnh/yếu/từ cấm/nhu cầu/việc tiếp theo
+    var deletedAt: Long = 0,           // thùng rác: thời điểm xoá mềm, 0 = chưa xoá
+    var serverUploadedAt: Long = 0     // đã tải lên máy chủ tập trung lúc nào
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("employeeId", employeeId); put("employeeName", employeeName)
@@ -51,6 +55,8 @@ data class CallRecord(
         put("uploadState", uploadState); put("driveFileId", driveFileId); put("uploadedAt", uploadedAt)
         put("uploadError", uploadError); put("localDeleted", localDeleted)
         put("mp3Path", mp3Path); put("bitrateKbps", bitrateKbps); put("audioInfo", audioInfo)
+        put("aiScore", aiScore); put("aiReview", aiReview); put("deletedAt", deletedAt)
+        put("serverUploadedAt", serverUploadedAt)
     }
     companion object {
         fun fromJson(o: JSONObject) = CallRecord(
@@ -66,7 +72,9 @@ data class CallRecord(
             driveFileId = o.optString("driveFileId"), uploadedAt = o.optLong("uploadedAt"),
             uploadError = o.optString("uploadError"), localDeleted = o.optBoolean("localDeleted"),
             mp3Path = o.optString("mp3Path"), bitrateKbps = o.optInt("bitrateKbps"),
-            audioInfo = o.optString("audioInfo")
+            audioInfo = o.optString("audioInfo"), aiScore = o.optInt("aiScore", -1),
+            aiReview = o.optString("aiReview"), deletedAt = o.optLong("deletedAt"),
+            serverUploadedAt = o.optLong("serverUploadedAt")
         )
     }
 }
@@ -100,6 +108,18 @@ class Store(private val ctx: Context) {
         prefs.edit()
             .putString("pinSalt", Base64.encodeToString(salt, Base64.NO_WRAP))
             .putString("pinHash", hash(pin, salt)).apply()
+    }
+    fun hasAdminPin() = prefs.contains("adminPinHash")
+    fun setAdminPin(pin: String) {
+        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        prefs.edit()
+            .putString("adminPinSalt", Base64.encodeToString(salt, Base64.NO_WRAP))
+            .putString("adminPinHash", hash(pin, salt)).apply()
+    }
+    fun checkAdminPin(pin: String): Boolean {
+        val salt = Base64.decode(prefs.getString("adminPinSalt", "") ?: return false, Base64.NO_WRAP)
+        return MessageDigest.isEqual(hash(pin, salt).toByteArray(),
+            (prefs.getString("adminPinHash", "") ?: "").toByteArray())
     }
     fun checkPin(pin: String): Boolean {
         val salt = Base64.decode(prefs.getString("pinSalt", "") ?: return false, Base64.NO_WRAP)
@@ -161,6 +181,8 @@ class Store(private val ctx: Context) {
         if (i >= 0) { l[i] = r; saveRecords(l) }
     }
     fun deleteRecord(id: String) = saveRecords(records().filter { it.id != id })
+    fun activeRecords() = records().filter { it.deletedAt == 0L }
+    fun trashedRecords() = records().filter { it.deletedAt > 0 }
 
     fun recordingsDir(): File = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "recordings").apply { mkdirs() }
 

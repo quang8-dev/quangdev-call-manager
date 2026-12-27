@@ -12,7 +12,23 @@ import java.net.URL
  * Hai cách: key riêng tự nhập (mã hoá AndroidKeyStore) hoặc máy chủ AI trung gian QuangDev.
  */
 object Ai {
+    data class AiResult(val transcript: String, val summary: String,
+                        val score: Int, val review: String)
+
+    fun forbiddenHits(store: Store, transcript: String): List<String> {
+        val words = store.getStr("forbiddenWords",
+            "cam kết 100%, đảm bảo chắc chắn, rẻ nhất thị trường, không cần hợp đồng")
+            .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val text = Fmt.noAccent(transcript)
+        return words.filter { text.contains(Fmt.noAccent(it)) }
+    }
+
     fun transcribeAndSummarize(store: Store, r: CallRecord): Pair<String, String> {
+        val res = analyzeCall(store, r)
+        return res.transcript to res.summary
+    }
+
+    fun analyzeCall(store: Store, r: CallRecord): AiResult {
         // Ưu tiên file MP3 (nhẹ, AI nghe tốt); video dùng MP3 tiếng đi kèm nếu có.
         val file = when {
             r.mp3Path.isNotEmpty() && File(r.mp3Path).exists() -> File(r.mp3Path)
@@ -23,17 +39,28 @@ object Ai {
             throw IllegalStateException("File lớn hơn 18 MB, hãy cắt ngắn hoặc dùng máy chủ AI trung gian")
         val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
         val mime = if (file.extension.equals("mp3", true)) "audio/mpeg" else "video/mp4"
-        val prompt = "Bạn là trợ lý ghi chép cuộc gọi bán hàng/chăm sóc khách hàng bằng tiếng Việt. " +
+        val forbidden = store.getStr("forbiddenWords",
+            "cam kết 100%, đảm bảo chắc chắn, rẻ nhất thị trường, không cần hợp đồng")
+        val prompt = "Bạn là trợ lý ghi chép và chấm điểm cuộc gọi bán hàng/chăm sóc khách hàng bằng tiếng Việt. " +
             "Hãy nghe bản ghi và trả lời đúng định dạng:\n" +
             "===VAN_BAN===\n<toàn văn hội thoại, ghi rõ Người gọi/Người nghe nếu phân biệt được>\n" +
-            "===TOM_TAT===\n<tóm tắt ngắn: nhu cầu khách, điều đã chốt, việc cần làm tiếp, hẹn lại nếu có>"
+            "===TOM_TAT===\n<tóm tắt ngắn: nhu cầu khách, điều đã chốt, việc cần làm tiếp, hẹn lại nếu có>\n" +
+            "===DIEM===\n<điểm tổng 0-10, chỉ ghi số>\n" +
+            "===NHAN_XET===\n<chấm theo tiêu chí: chào hỏi/giới thiệu, khai thác nhu cầu, trình bày lợi ích, " +
+            "xử lý phản đối, chốt bước tiếp theo, thái độ/lắng nghe. Nêu điểm mạnh, điểm yếu, " +
+            "từ/cụm từ cấm đã dùng nếu có (danh sách cấm: $forbidden), nhu cầu khách, việc cần làm tiếp>"
         val mode = store.getStr("aiMode", "gemini")
         val text = if (mode == "proxy") callProxy(store, prompt, b64, mime) else callGemini(store, prompt, b64, mime)
-        val parts = text.split("===TOM_TAT===")
-        val transcript = parts[0].substringAfter("===VAN_BAN===").trim()
-        val summary = if (parts.size > 1) parts[1].trim() else ""
+        val transcript = text.substringAfter("===VAN_BAN===").substringBefore("===TOM_TAT===").trim()
+        val summary = text.substringAfter("===TOM_TAT===", "").substringBefore("===DIEM===").trim()
+        val scoreText = text.substringAfter("===DIEM===", "").substringBefore("===NHAN_XET===")
+        val score = Regex("\\d+").find(scoreText)?.value?.toIntOrNull()?.coerceIn(0, 10) ?: -1
+        var review = text.substringAfter("===NHAN_XET===", "").trim()
+        val hits = forbiddenHits(store, transcript)
+        if (hits.isNotEmpty())
+            review = "⚠️ Từ cấm đã dùng: ${hits.joinToString(", ")}\n" + review
         if (transcript.isEmpty()) throw IllegalStateException("AI không trả văn bản, thử lại sau")
-        return transcript to summary
+        return AiResult(transcript, summary, score, review)
     }
 
     private fun callGemini(store: Store, prompt: String, b64: String, mime: String): String {
