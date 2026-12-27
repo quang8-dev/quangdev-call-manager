@@ -59,12 +59,50 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        store = Store(this)
-        if (store.getStr("deviceId").isEmpty())
-            store.setStr("deviceId", "android-" + UUID.randomUUID().toString().take(8))
-        RecorderService.ensureChannel(this)
-        handleOAuthIntent(intent)
-        showPin()
+        CrashLog.install(this)
+        try {
+            store = Store(this)
+            if (store.getStr("deviceId").isEmpty())
+                store.setStr("deviceId", "android-" + UUID.randomUUID().toString().take(8))
+            try { RecorderService.ensureChannel(this) } catch (_: Exception) {}
+            handleOAuthIntent(intent)
+            showPin()
+            val crash = CrashLog.read(this)
+            if (crash.isNotEmpty()) showCrashDialog(crash)
+        } catch (e: Throwable) {
+            try { CrashLog.write(this, "Khởi động MainActivity", e) } catch (_: Exception) {}
+            showErrorScreen(e)
+        }
+    }
+
+    private fun showCrashDialog(log: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Lần mở trước app gặp lỗi")
+            .setMessage("App đã ghi lại nhật ký lỗi. Bạn có thể chia sẻ nhật ký này để được sửa lỗi, hoặc bỏ qua để dùng tiếp.")
+            .setPositiveButton("Chia sẻ nhật ký") { _, _ -> shareCrashLog(log) }
+            .setNegativeButton("Bỏ qua") { _, _ -> CrashLog.clear(this) }
+            .show()
+    }
+
+    private fun shareCrashLog(log: String) {
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Nhật ký lỗi QuangDev Call Manager")
+            putExtra(Intent.EXTRA_TEXT, log.take(30000))
+        }
+        startActivity(Intent.createChooser(send, "Chia sẻ nhật ký lỗi"))
+    }
+
+    private fun showErrorScreen(e: Throwable) {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(bg)
+            setPadding(dp(24), dp(40), dp(24), dp(24))
+        }
+        root.addView(tv("⚠️ App gặp lỗi khi khởi động", 20f, navy, true))
+        root.addView(tv("Lỗi: ${e.javaClass.simpleName}: ${e.message ?: "không rõ"}\n\nHãy chia sẻ nhật ký lỗi để được hỗ trợ, hoặc gỡ app cài lại bản mới nhất.", 15f, ink))
+        root.addView(btn("Chia sẻ nhật ký lỗi", primary = true) { shareCrashLog(CrashLog.read(this)) })
+        root.addView(btn("Thử mở lại") { recreate() })
+        setContentView(ScrollView(this).apply { addView(root) })
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -223,13 +261,24 @@ class MainActivity : Activity() {
     }
 
     private fun afterUnlock() {
-        store.cleanupRetention()
+        try { store.cleanupRetention() } catch (_: Exception) {}
+        // Chỉ khởi động dịch vụ ghi âm khi đã có quyền micro: Android 14/realme UI
+        // giết tiến trình nếu startForegroundService kiểu microphone chưa có quyền.
         if (store.getBool("monitorEnabled", true)) {
-            try { RecorderService.start(this) } catch (_: Exception) {}
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                try { RecorderService.start(this) } catch (e: Throwable) {
+                    try { CrashLog.write(this, "Khởi động dịch vụ ghi âm", e) } catch (_: Exception) {}
+                }
+            } else {
+                toast("Hãy bấm Cấp quyền cơ bản để bật theo dõi & ghi âm")
+            }
         }
-        DriveUploadJob.schedule(this)
-        io.execute { RecorderService.syncCallLog(this) }
-        render()
+        try { DriveUploadJob.schedule(this) } catch (_: Exception) {}
+        io.execute { try { RecorderService.syncCallLog(this) } catch (_: Throwable) {} }
+        try { render() } catch (e: Throwable) {
+            try { CrashLog.write(this, "Vẽ màn hình chính", e) } catch (_: Exception) {}
+            showErrorScreen(e)
+        }
     }
 
     // ---------- Khung chính ----------

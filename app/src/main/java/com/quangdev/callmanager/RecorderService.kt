@@ -43,9 +43,15 @@ class RecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         store = Store(this)
-        ensureChannel(this)
-        startForeground(NOTIF_ID, idleNotification().build(),
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+        try { ensureChannel(this) } catch (_: Exception) {}
+        try {
+            startForeground(NOTIF_ID, idleNotification().build(),
+                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
+        } catch (e: Throwable) {
+            // Chưa có quyền micro (Android 14/realme UI): dừng êm thay vì crash cả app.
+            try { CrashLog.write(this, "startForeground RecorderService", e) } catch (_: Exception) {}
+            stopSelf(); return
+        }
         registerTelephony()
     }
 
@@ -84,7 +90,7 @@ class RecorderService : Service() {
                 @Suppress("DEPRECATION")
                 telephony?.listen(l, PhoneStateListener.LISTEN_CALL_STATE)
             }
-        } catch (e: SecurityException) { /* chưa cấp quyền điện thoại */ }
+        } catch (e: Throwable) { /* chưa cấp quyền điện thoại */ }
     }
 
     private fun onPhoneState(state: Int) {
@@ -235,15 +241,21 @@ class RecorderService : Service() {
             }
         }
         fun start(ctx: Context) {
-            val i = Intent(ctx, RecorderService::class.java)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            if (ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) return
+            try {
+                val i = Intent(ctx, RecorderService::class.java)
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            } catch (_: Throwable) {}
         }
         fun command(ctx: Context, action: String, app: String = "", contact: String = "",
                     number: String = "", direction: String = "") {
             val i = Intent(ctx, RecorderService::class.java).setAction(action)
                 .putExtra("app", app).putExtra("contact", contact)
                 .putExtra("number", number).putExtra("direction", direction)
-            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            try {
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i) else ctx.startService(i)
+            } catch (_: Throwable) {}
         }
 
         /** Đồng bộ nhật ký cuộc gọi hệ thống (chỉ siêu dữ liệu) để báo cáo đủ cả cuộc không ghi được. */
@@ -275,7 +287,7 @@ class RecorderService : Service() {
                         added++
                     }
                 }
-            } catch (e: SecurityException) { /* chưa cấp quyền nhật ký */ }
+            } catch (e: Throwable) { /* chưa cấp quyền nhật ký */ }
         }
     }
 }
@@ -310,9 +322,11 @@ class CallNotificationListener : android.service.notification.NotificationListen
 
 class BootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        val store = Store(ctx)
-        if (store.getBool("monitorEnabled", true)) RecorderService.start(ctx)
-        DriveUploadJob.schedule(ctx)
-        store.cleanupRetention()
+        try {
+            val store = Store(ctx)
+            if (store.getBool("monitorEnabled", true)) RecorderService.start(ctx)
+            try { DriveUploadJob.schedule(ctx) } catch (_: Throwable) {}
+            try { store.cleanupRetention() } catch (_: Throwable) {}
+        } catch (_: Throwable) {}
     }
 }

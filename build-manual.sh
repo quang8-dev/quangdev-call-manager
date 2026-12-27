@@ -24,7 +24,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 2 --version-name 0.1.1 \
+  --version-code 3 --version-name 0.1.1 \
   "$OUT/res.zip"
 
 if find "$OUT/gen" -name '*.java' | grep -q .; then

@@ -30,3 +30,10 @@ Bản v0.1.1 đã đóng gói lại ký đủ v1+v2+v3 để tương thích tố
   nếu nhỏ hơn là tải chưa xong, xoá và tải lại bằng Wi-Fi.
 
 Cài xong mở app, đặt PIN quản trị lần đầu, cấp quyền theo hướng dẫn tích hợp trong app.
+
+## Cập nhật v0.1.1 sửa lỗi mở app tự thoát
+- Cài đè trực tiếp file v0.1.1 lên bản v0.1 (cùng chữ ký, versionCode cao hơn), dữ liệu giữ nguyên.
+- Nếu cài đè vẫn lỗi: gỡ app cũ rồi cài v0.1.1, đặt lại PIN và cấp quyền lại.
+- Mở app lần đầu: đặt/nhập PIN → bấm **Cấp quyền cơ bản** → cho phép Micro/Điện thoại/Nhật ký/Thông báo.
+  Dịch vụ ghi âm chỉ chạy sau khi có quyền Micro (bản cũ tự chạy trước khi có quyền nên bị Android 14/realme UI đóng app).
+- Nếu app vẫn gặp lỗi, app sẽ hiện màn hình báo lỗi + nút **Chia sẻ nhật ký lỗi** thay vì thoát im lặng.
