@@ -86,7 +86,8 @@ object Drive {
         store.setBool("driveConnected", false)
     }
 
-    /** Tải một bản ghi lên Drive: thư mục QuangDev Call Manager/<nhân viên>/<tháng>. */
+    /** Tải một bản ghi lên Drive: thư mục QuangDev Call Manager/<nhân viên>/<tháng>.
+     *  Ghi âm là MP3; video tải MP4 kèm file MP3 tiếng đi kèm nếu có. */
     fun upload(store: Store, r: CallRecord): String {
         val token = accessToken(store)
         if (token.isEmpty()) throw IllegalStateException("Chưa kết nối Google Drive hoặc phiên đã hết hạn")
@@ -95,12 +96,31 @@ object Drive {
         val root = ensureFolder(token, "QuangDev Call Manager", null)
         val empFolder = ensureFolder(token, r.employeeName.ifEmpty { "Chưa gán nhân viên" }, root)
         val monthFolder = ensureFolder(token, Fmt.month(r.startedAt), empFolder)
-        val name = Fmt.driveFileName(r)
-        val mime = if (r.kind == "video") "video/mp4" else "audio/mp4"
-        // Khởi tạo phiên tải resumable
+        val desc = "QuangDev Call Manager · ${r.app} · ${r.contact} ${r.number} · ${Fmt.dateTime(r.startedAt)}"
+        // Video: mặc định chỉ tải MP3 tiếng lên Drive; MP4 hình giữ trên điện thoại,
+        // chỉ tải khi quản trị bật riêng trong cài đặt.
+        if (r.kind == "video") {
+            val mp3 = if (r.mp3Path.isNotEmpty()) File(r.mp3Path) else null
+            var mp3Id = ""
+            if (mp3 != null && mp3.exists()) {
+                mp3Id = uploadFile(token, mp3, mp3.name, "audio/mpeg",
+                    "$desc · tiếng MP3 của cuộc gọi video", monthFolder)
+            }
+            if (store.getBool("uploadVideoMp4", false)) {
+                val mp4Id = uploadFile(token, file, Fmt.driveFileName(r), "video/mp4", desc, monthFolder)
+                return if (mp3Id.isNotEmpty()) mp3Id else mp4Id
+            }
+            if (mp3Id.isNotEmpty()) return mp3Id
+            throw IllegalStateException("Chưa có file MP3 tiếng của video để tải Drive")
+        }
+        return uploadFile(token, file, Fmt.driveFileName(r), "audio/mpeg", desc, monthFolder)
+    }
+
+    private fun uploadFile(token: String, file: File, name: String, mime: String,
+                           description: String, folderId: String): String {
         val meta = JSONObject().apply {
-            put("name", name); put("parents", org.json.JSONArray().put(monthFolder))
-            put("description", "QuangDev Call Manager · ${r.app} · ${r.contact} ${r.number} · ${Fmt.dateTime(r.startedAt)}")
+            put("name", name); put("parents", org.json.JSONArray().put(folderId))
+            put("description", description)
         }
         val conn = URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
             .openConnection() as HttpURLConnection
@@ -169,6 +189,7 @@ object Drive {
         for (r in store.records().filter { it.uploadState in listOf("pending", "error") && it.filePath.isNotEmpty() }) {
             r.uploadState = "uploading"; store.updateRecord(r)
             try {
+                ensureMp3(ctx, store, r)
                 r.driveFileId = upload(store, r)
                 r.uploadState = "uploaded"; r.uploadedAt = System.currentTimeMillis(); r.uploadError = ""
                 ok++
@@ -179,6 +200,27 @@ object Drive {
         }
         store.cleanupRetention()
         return ok to fail
+    }
+
+    /** Bảo đảm bản ghi có MP3 thật trước khi tải: chuyển file cũ/video sang MP3. */
+    fun ensureMp3(ctx: Context, store: Store, r: CallRecord) {
+        val br = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+        val src = File(r.filePath)
+        if (!src.exists()) return
+        if (r.kind == "video") {
+            if (r.mp3Path.isEmpty() || !File(r.mp3Path).exists()) {
+                val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
+                if (Mp3Convert.convertToMp3(ctx, src, out, br)) {
+                    r.mp3Path = out.absolutePath; r.bitrateKbps = br; store.updateRecord(r)
+                }
+            }
+        } else if (!r.filePath.endsWith(".mp3", true)) {
+            val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
+            if (Mp3Convert.convertToMp3(ctx, src, out, br)) {
+                r.filePath = out.absolutePath; r.mp3Path = out.absolutePath
+                r.fileSize = out.length(); r.bitrateKbps = br; store.updateRecord(r)
+            }
+        }
     }
 
     private fun postForm(url: String, body: String): String {

@@ -87,7 +87,7 @@ Không gửi Client ID/mật khẩu cho ai qua chat; Client ID không phải m�
 ## 9. Tải Drive tự động & giữ 30 ngày
 
 • Bật "Tự tải lên khi có Wi-Fi": app xếp hàng và tải khi có Wi-Fi/mạng không giới hạn, kể cả khi app đóng (việc nền hệ thống).
-• Thư mục Drive: QuangDev Call Manager/<Tên nhân viên>/<yyyy-MM>/, tên file: NhanVien_UngDung_KhachHang_yyyyMMdd-HHmmss.m4a (video .mp4).
+• Thư mục Drive: QuangDev Call Manager/<Tên nhân viên>/<yyyy-MM>/, tên file: NhanVien_UngDung_KhachHang_yyyyMMdd-HHmmss.mp3 (video .mp4 kèm file .mp3 tiếng đi kèm).
 • Trạng thái từng bản ghi: Chờ tải / Đang tải / Đã tải / Lỗi (kèm lý do, bấm Thử lại).
 • Giữ trên điện thoại: mặc định 30 ngày sau khi đã tải lên Drive thì tự xóa bản trên máy (chỉnh số ngày trong Drive & AI; 0 = giữ mãi). Bản chưa tải thành công KHÔNG bao giờ bị xóa tự động.
 • Nút "Tải ngay" tải thủ công kể cả 4G.
@@ -114,7 +114,7 @@ Báo cáo gồm cả cuộc gọi chỉ có nhật ký (không ghi được âm)
 
 ## 12. Giới hạn thật của Android (đọc kỹ)
 
-• Android không cho ứng dụng thường ghi trực tiếp đường tiếng cuộc gọi (VOICE_CALL bị chặn từ Android 10). App ghi qua micro/loa ngoài theo nguồn VOICE_COMMUNICATION: tiếng nhân viên rõ, tiếng khách rõ khi bật loa ngoài, có thể nhỏ/mất khi áp tai nghe hoặc dùng tai nghe Bluetooth, tùy hãng máy.
+• Android không cho ứng dụng thường ghi trực tiếp đường tiếng cuộc gọi (VOICE_CALL bị chặn từ Android 10). Từ v0.2 app ghi PCM qua micro rồi mã hoá MP3 thật (64/128 kbps), tự chọn nguồn VOICE_COMMUNICATION/MIC/VOICE_RECOGNITION, đo mức tín hiệu và cảnh báo nếu im lặng. Tiếng khách rõ khi bật loa ngoài, có thể nhỏ/mất khi áp tai nghe hoặc dùng tai nghe Bluetooth, tùy hãng máy.
 • Một số hãng (Xiaomi, Samsung, Oppo...) có sẵn ghi âm cuộc gọi hệ thống; nếu máy đã có, có thể dùng song song nhưng tránh hai app cùng ghi gây xung đột micro.
 • Ứng dụng VoIP (Zalo/Messenger/Telegram/Viber/WhatsApp/Tammi) không mở API ghi âm cho app khác. App nhận biết cuộc gọi qua thông báo; nếu nhân viên tắt thông báo của ứng dụng gọi, app không biết có cuộc gọi. Tammi là ứng dụng mới của Viettel, app nhận diện theo tên gói chứa "tammi" và thông báo cuộc gọi; cần kiểm chứng trên máy thật.
 • Ghi hình video cần đồng ý MediaProjection mỗi phiên theo quy định Android, không bỏ qua được.
@@ -126,7 +126,7 @@ Báo cáo gồm cả cuộc gọi chỉ có nhật ký (không ghi được âm)
 
 • Không ghi âm cuộc gọi thường: kiểm tra quyền Micro + Điện thoại, tắt tối ưu pin, bật Tự khởi động; thử nút Ghi âm thử.
 • Không nhận cuộc gọi Zalo/...: bật quyền Đọc thông báo cho app; bật thông báo cuộc gọi trong ứng dụng gọi; không bật chế độ Không làm phiền chặn thông báo.
-• File ghi âm chỉ có tiếng nhân viên: bật loa ngoài khi gọi; bỏ tai nghe Bluetooth; thử máy khác để so sánh.
+• File ghi âm chỉ có tiếng nhân viên/im lặng: bật loa ngoài khi gọi; bỏ tai nghe Bluetooth; vào Tổng quan → Kiểm tra micro ghi thử 5 giây, bấm Tự dò nguồn tốt nhất hoặc chọn nguồn MIC rồi ghi thử lại. Bản ghi cũ .m4a chuyển sang MP3 bằng nút Chuyển tất cả bản ghi cũ sang MP3.
 • Không tải được Drive: kiểm tra đã đăng nhập Google, có Wi-Fi, Client ID đúng package/SHA-1; xem lý do lỗi ở từng bản ghi rồi Thử lại.
 • AI báo lỗi key/hết hạn mức: kiểm tra key Gemini còn hạn mức, hoặc mã lớp máy chủ AI còn lượt.
 • App bị tắt sau vài giờ: đặt pin Không hạn chế, khóa app trong danh sách gần đây (một số hãng), bật Tự khởi động.

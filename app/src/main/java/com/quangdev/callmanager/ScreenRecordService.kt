@@ -142,6 +142,20 @@ class ScreenRecordService : Service() {
                 rec.filePath = ""; rec.fileSize = 0; rec.kind = "log"; rec.uploadState = "none"
                 rec.note = "Ghi hình quá ngắn hoặc bị Android dừng; chỉ lưu nhật ký."
             }
+            if (rec.kind == "video" && rec.filePath.isNotEmpty()) {
+                // Xuất thêm MP3 tiếng đi kèm từ video MP4.
+                val mp3 = File(File(rec.filePath).parentFile,
+                    File(rec.filePath).nameWithoutExtension + ".mp3")
+                val store2 = Store(this)
+                val bitrate = store2.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                Thread {
+                    if (Mp3Convert.convertToMp3(this, File(rec.filePath), mp3, bitrate)) {
+                        rec.mp3Path = mp3.absolutePath
+                        rec.bitrateKbps = bitrate
+                        store2.updateRecord(rec)
+                    }
+                }.start()
+            }
             Store(this).addRecord(rec)
             if (rec.uploadState == "pending") DriveUploadJob.schedule(this)
         }

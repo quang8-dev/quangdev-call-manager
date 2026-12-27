@@ -55,6 +55,8 @@ class MainActivity : Activity() {
     private var filterEmployee = "Tất cả"
     private var period = "week"
     private var player: MediaPlayer? = null
+    private var micTestRecorder: Mp3Recorder? = null
+    private var micTestFile: File? = null
     private val io = Executors.newSingleThreadExecutor()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -293,7 +295,7 @@ class MainActivity : Activity() {
         }
         header.addView(tv("📞 QuangDev Call Manager", 20f, Color.WHITE, true))
         val emp = store.deviceEmployee()
-        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.1 nội bộ",
+        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.2 nội bộ · ghi âm MP3",
             13f, Color.rgb(180, 200, 230)))
         root.addView(header)
 
@@ -386,6 +388,8 @@ class MainActivity : Activity() {
         video.addView(btn("⏹ Dừng ghi hình") { ScreenRecordService.stop(this); toast("Đã gửi lệnh dừng ghi hình") })
         content.addView(video)
 
+        content.addView(micTestCard())
+
         val perms = card()
         perms.addView(tv("Cấp quyền", 17f, navy, true))
         perms.addView(tv(permissionStatus(), 14f, muted))
@@ -426,6 +430,147 @@ class MainActivity : Activity() {
         srow.addView(btn("Khóa ngay") { unlocked = false; showPin() })
         sec.addView(srow)
         content.addView(sec)
+    }
+
+
+    // ---------- Kiểm tra micro & nguồn âm thanh ----------
+    private fun micTestCard(): View {
+        val c = card()
+        c.addView(tv("🎤 Kiểm tra micro & nguồn âm thanh", 17f, navy, true))
+        c.addView(tv("Bản ghi lưu MP3 thật. Nếu file ghi âm im lặng/không nghe được, hãy ghi thử 5 giây, " +
+            "nói to gần máy, nghe lại và chọn nguồn nghe rõ nhất cho máy này.", 14f, muted))
+        val srcPref = store.getStr("audioSource", AudioSources.AUTO)
+        val best = store.getStr("bestAudioSource")
+        c.addView(tv("Nguồn đang chọn: ${AudioSources.label(srcPref)}" +
+            if (best.isNotEmpty()) "\nNguồn tốt đã biết trên máy này: ${AudioSources.label(best)}" else "",
+            14f, ink))
+        val srow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        srow.addView(btn("Chọn nguồn âm thanh") {
+            choose("Nguồn âm thanh ghi cuộc gọi", AudioSources.options.map { it.second }) { label ->
+                val key = AudioSources.options.first { it.second == label }.first
+                store.setStr("audioSource", key)
+                toast("Đã chọn: $label"); render()
+            }
+        })
+        val br = store.getInt("mp3BitrateKbps", 64)
+        srow.addView(btn("MP3: $br kbps") {
+            choose("Chất lượng MP3", listOf("64 kbps (nhẹ, rõ tiếng nói)", "128 kbps (rõ hơn, file gấp đôi)")) { label ->
+                store.setInt("mp3BitrateKbps", if (label.startsWith("128")) 128 else 64)
+                toast("Đã lưu chất lượng MP3"); render()
+            }
+        })
+        c.addView(srow)
+        val levelLabel = tv("Mức âm lượng: —", 14f, muted)
+        val levelBarWrap = LinearLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(5).toFloat(); setColor(Color.rgb(226, 233, 244))
+            }
+        }
+        val levelBar = View(this).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(5).toFloat(); setColor(green)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(4), ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+        levelBarWrap.addView(levelBar)
+        c.addView(levelLabel); c.addView(levelBarWrap)
+        val resultLabel = tv("", 14f, ink)
+        val trow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        trow.addView(btn("🎙 Ghi thử 5 giây", primary = true) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                toast("Hãy bấm Cấp quyền cơ bản và cho phép Micro trước"); return@btn
+            }
+            val f = File(store.recordingsDir(), "kiem-tra-micro.mp3")
+            micTestFile = f
+            val rec = Mp3Recorder(this, store, f) { level, db, silent ->
+                runOnUiThread {
+                    levelBar.layoutParams = LinearLayout.LayoutParams(
+                        (resources.displayMetrics.widthPixels * 0.8 * level).toInt().coerceAtLeast(dp(4)),
+                        ViewGroup.LayoutParams.MATCH_PARENT)
+                    levelLabel.text = "Mức âm lượng: ${"%.0f".format(db)} dB" +
+                        if (silent) " · ⚠️ đang im lặng, hãy nói to/bật loa ngoài" else ""
+                }
+            }
+            micTestRecorder = rec
+            if (!rec.start()) { toast("Không mở được micro: ${rec.error}"); return@btn }
+            resultLabel.text = "Đang ghi thử… hãy nói: A lô, một hai ba bốn năm"
+            io.execute {
+                Thread.sleep(5000)
+                val ok = rec.stop()
+                runOnUiThread {
+                    val st = rec.stats
+                    resultLabel.text = if (ok && !st.isSilent) {
+                        store.setStr("bestAudioSource", st.sourceUsed)
+                        "✅ Nghe rõ! ${st.describe()}\nĐã nhớ nguồn này cho máy. Bấm Nghe lại để kiểm tra."
+                    } else if (ok) {
+                        "⚠️ File có tiếng rất nhỏ/im lặng (${st.describe()}). " +
+                            "Hãy chọn nguồn âm thanh khác ở trên rồi ghi thử lại, hoặc bật loa ngoài khi gọi."
+                    } else "❌ Ghi thử lỗi: ${rec.error}"
+                }
+            }
+        })
+        trow.addView(btn("▶ Nghe lại bản ghi thử") {
+            val f = micTestFile ?: File(store.recordingsDir(), "kiem-tra-micro.mp3")
+            if (!f.exists()) { toast("Chưa có bản ghi thử"); return@btn }
+            try {
+                player?.release()
+                player = MediaPlayer().apply { setDataSource(f.absolutePath); prepare(); start() }
+                toast("Đang phát bản ghi thử MP3 (${Fmt.size(f.length())})")
+            } catch (e: Exception) { toast("Không phát được: ${e.message}") }
+        })
+        c.addView(trow)
+        c.addView(resultLabel)
+        c.addView(btn("🔍 Tự dò nguồn tốt nhất trên máy này") {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                toast("Hãy cấp quyền Micro trước"); return@btn
+            }
+            resultLabel.text = "Đang dò 3 nguồn, hãy nói liên tục gần máy khoảng 3 giây…"
+            io.execute {
+                val results = listOf("voice_communication", "mic", "voice_recognition")
+                    .map { it to Mp3Recorder.probeSource(this, it) }
+                val bestSrc = results.filter { it.second > -999 }.maxByOrNull { it.second }
+                runOnUiThread {
+                    if (bestSrc == null) {
+                        resultLabel.text = "❌ Không nguồn nào mở được micro. Kiểm tra quyền Micro."
+                    } else {
+                        store.setStr("bestAudioSource", bestSrc.first)
+                        resultLabel.text = "Kết quả dò nguồn (cao hơn = rõ hơn):\n" +
+                            results.joinToString("\n") {
+                                "• ${AudioSources.label(it.first)}: " +
+                                    if (it.second <= -999) "lỗi" else "${"%.0f".format(it.second)} dB"
+                            } + "\n✅ Đã chọn nguồn tốt nhất: ${AudioSources.label(bestSrc.first)}"
+                    }
+                }
+            }
+        })
+        c.addView(btn("🔁 Chuyển tất cả bản ghi cũ sang MP3") {
+            val olds = store.records().filter {
+                it.kind == "audio" && it.filePath.isNotEmpty() &&
+                    !it.filePath.endsWith(".mp3", true) && File(it.filePath).exists()
+            }
+            if (olds.isEmpty()) { toast("Không còn bản ghi cũ nào cần chuyển"); return@btn }
+            confirm("Chuyển ${olds.size} bản ghi cũ sang MP3?",
+                "File cũ .m4a sẽ được chuyển thành MP3 thật; bản đã tải Drive sẽ chờ tải lại bản MP3.", "Chuyển") {
+                toast("Đang chuyển ${olds.size} bản ghi…")
+                io.execute {
+                    var ok = 0
+                    val br2 = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                    for (r in olds) {
+                        val src = File(r.filePath)
+                        val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
+                        if (Mp3Convert.convertToMp3(this, src, out, br2)) {
+                            r.filePath = out.absolutePath; r.mp3Path = out.absolutePath
+                            r.fileSize = out.length(); r.bitrateKbps = br2
+                            if (r.uploadState == "uploaded") r.uploadState = "pending"
+                            store.updateRecord(r); ok++
+                        }
+                    }
+                    runOnUiThread { toast("Đã chuyển $ok/${olds.size} bản ghi sang MP3"); render() }
+                }
+            }
+        })
+        return c
     }
 
     private fun permissionStatus(): String {
@@ -580,7 +725,11 @@ class MainActivity : Activity() {
         }
         val who = r.contact.ifEmpty { r.number }.ifEmpty { "Không rõ liên hệ" }
         layout.addView(tv("$who · ${r.app}", 18f, navy, true))
-        layout.addView(tv("${Fmt.dateTime(r.startedAt)} · ${r.direction} · ${Fmt.duration(r.durationSec)}\nNhân viên: ${r.employeeName}\nLoại: ${r.kind} · ${Fmt.size(r.fileSize)}\nDrive: ${r.uploadState}${if (r.uploadError.isNotEmpty()) " (${r.uploadError})" else ""}", 14f, muted))
+        val mp3Info = if (r.mp3Path.isNotEmpty() && File(r.mp3Path).exists())
+            Mp3Convert.probeMp3(File(r.mp3Path))?.let { "MP3 thật · ${it.first} kbps · ${it.second / 1000.0} kHz" }
+                ?: "File .mp3 (chưa đọc được header)"
+            else ""
+        layout.addView(tv("${Fmt.dateTime(r.startedAt)} · ${r.direction} · ${Fmt.duration(r.durationSec)}\nNhân viên: ${r.employeeName}\nLoại: ${r.kind} · ${Fmt.size(r.fileSize)}${if (mp3Info.isNotEmpty()) "\n$mp3Info" else ""}${if (r.audioInfo.isNotEmpty()) "\n${r.audioInfo}" else ""}\nDrive: ${r.uploadState}${if (r.uploadError.isNotEmpty()) " (${r.uploadError})" else ""}", 14f, muted))
         val contact = input("Tên khách hàng", r.contact)
         val number = input("Số điện thoại/tài khoản", r.number)
         val tag = input("Thẻ khách hàng (VD: khách VIP, bảo hành)", r.tag)
@@ -623,6 +772,7 @@ class MainActivity : Activity() {
                 toast("Đang tải lên Drive…")
                 io.execute {
                     try {
+                        Drive.ensureMp3(this, store, r)
                         r.driveFileId = Drive.upload(store, r)
                         r.uploadState = "uploaded"; r.uploadedAt = System.currentTimeMillis(); r.uploadError = ""
                         store.updateRecord(r)
@@ -634,7 +784,32 @@ class MainActivity : Activity() {
                     }
                 }
             })
-            actions.addView(btn("Chia sẻ file") { shareRecordFile(r) })
+            actions.addView(btn("Chia sẻ file MP3") { shareRecordFile(r) })
+            if (!r.filePath.endsWith(".mp3", true) || r.kind == "video") {
+                actions.addView(btn("🔁 Chuyển sang MP3") {
+                    toast("Đang chuyển sang MP3…")
+                    io.execute {
+                        val src = File(r.filePath)
+                        val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
+                        val br = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                        val ok = Mp3Convert.convertToMp3(this, src, out, br)
+                        runOnUiThread {
+                            if (ok) {
+                                if (r.kind == "video") { r.mp3Path = out.absolutePath }
+                                else {
+                                    r.filePath = out.absolutePath; r.mp3Path = out.absolutePath
+                                    r.fileSize = out.length()
+                                    if (r.uploadState == "uploaded") r.uploadState = "pending"
+                                }
+                                r.bitrateKbps = br
+                                store.updateRecord(r)
+                                toast("Đã chuyển sang MP3: ${out.name}")
+                                dialog.dismiss(); render()
+                            } else toast("Chuyển MP3 lỗi, file cũ có thể đã hỏng/im lặng")
+                        }
+                    }
+                })
+            }
         }
         actions.addView(btn("🎙 Đọc ghi chú bằng giọng nói") {
             store.setStr("dictateRecordId", r.id)
@@ -690,10 +865,10 @@ class MainActivity : Activity() {
         io.execute {
             try {
                 val uri = saveToDownloads(Fmt.driveFileName(r),
-                    if (r.kind == "video") "video/mp4" else "audio/mp4", file.readBytes())
+                    if (r.kind == "video") "video/mp4" else "audio/mpeg", file.readBytes())
                 runOnUiThread {
                     val i = Intent(Intent.ACTION_SEND).apply {
-                        type = if (r.kind == "video") "video/mp4" else "audio/mp4"
+                        type = if (r.kind == "video") "video/mp4" else "audio/mpeg"
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
@@ -883,6 +1058,9 @@ class MainActivity : Activity() {
             else { expectReturn = true; startActivity(i) }
         })
         drive.addView(drow)
+        drive.addView(switchRow("Tải cả video MP4 lên Drive",
+            "Tắt (mặc định): chỉ tải MP3 tiếng, MP4 hình giữ trên điện thoại theo thời gian lưu",
+            store.getBool("uploadVideoMp4", false)) { store.setBool("uploadVideoMp4", it) })
         drive.addView(switchRow("Tự tải lên khi có Wi-Fi", "Tải nền khi có mạng không giới hạn",
             store.getBool("autoUploadWifi", true)) { v ->
             store.setBool("autoUploadWifi", v); if (v) DriveUploadJob.schedule(this)

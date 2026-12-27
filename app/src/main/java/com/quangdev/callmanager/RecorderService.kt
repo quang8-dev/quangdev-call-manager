@@ -9,7 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioManager
-import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
@@ -27,7 +26,9 @@ import java.util.concurrent.Executors
  */
 class RecorderService : Service() {
     private lateinit var store: Store
-    private var recorder: MediaRecorder? = null
+    private var recorder: Mp3Recorder? = null
+    @Volatile private var levelDb: Double = -90.0
+    @Volatile private var silentWarned = false
     private var current: CallRecord? = null
     private var startedMs = 0L
     private val handler = Handler(Looper.getMainLooper())
@@ -116,23 +117,21 @@ class RecorderService : Service() {
         val rec = CallRecord(employeeId = emp?.id ?: "", employeeName = emp?.name ?: "Chưa gán nhân viên",
             app = app, contact = contact, number = number, direction = direction, kind = "audio")
         val file = File(store.recordingsDir(), Fmt.driveFileName(rec))
-        val mr = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(this) else @Suppress("DEPRECATION") MediaRecorder()
-        try {
-            // VOICE_COMMUNICATION: nguồn hợp lệ cho ứng dụng bên thứ ba; tiếng đầu bên kia
-            // phụ thuộc hãng máy/ứng dụng (Android chặn VOICE_CALL với app thường).
-            try { mr.setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION) }
-            catch (e: Exception) { mr.setAudioSource(MediaRecorder.AudioSource.MIC) }
-            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            mr.setAudioSamplingRate(44100); mr.setAudioEncodingBitRate(96000)
-            mr.setOutputFile(file.absolutePath)
-            mr.prepare(); mr.start()
-        } catch (e: Exception) {
-            try { mr.release() } catch (_: Exception) {}
-            notifyError("Không ghi âm được ($app): ${e.message}. Kiểm tra quyền micro.")
+        silentWarned = false; levelDb = -90.0
+        val mr = Mp3Recorder(this, store, file) { _, db, silentLong ->
+            levelDb = db
+            if (silentLong && !silentWarned) {
+                silentWarned = true
+                updateNotification(baseNotification(
+                    "⚠️ Đang ghi âm $app nhưng chưa nghe thấy tiếng",
+                    "Hãy bật LOA NGOÀI và để điện thoại gần người nói. Kiểm tra micro trong app nếu vẫn im lặng."))
+            }
+        }
+        if (!mr.start()) {
+            notifyError("Không ghi âm được ($app): ${mr.error}")
             return
         }
-        recorder = mr; current = rec.apply { filePath = file.absolutePath }
+        recorder = mr; current = rec.apply { filePath = file.absolutePath; mp3Path = file.absolutePath }
         startedMs = System.currentTimeMillis()
         beep()
         scheduleBeep()
@@ -166,18 +165,31 @@ class RecorderService : Service() {
         val rec = current
         recorder = null; current = null
         beepRunnable?.let { handler.removeCallbacks(it) }
-        var ok = true
-        try { mr.stop() } catch (e: Exception) { ok = false }
-        try { mr.release() } catch (_: Exception) {}
+        val ok = mr.stop()
         if (rec != null) {
             rec.durationSec = ((System.currentTimeMillis() - startedMs) / 1000).coerceAtLeast(0)
             val f = File(rec.filePath)
             rec.fileSize = if (f.exists()) f.length() else 0
-            if (!ok || rec.fileSize < 1000) {
-                if (f.exists()) f.delete()
-                rec.filePath = ""; rec.fileSize = 0; rec.kind = "log"; rec.uploadState = "none"
-                rec.note = "Cuộc gọi quá ngắn hoặc máy không cho ghi âm; chỉ lưu nhật ký."
+            rec.bitrateKbps = mr.stats.bitrateKbps
+            rec.audioInfo = mr.stats.describe() +
+                if (mr.stats.bluetoothRoute) " · tai nghe Bluetooth" else ""
+            when {
+                !ok || rec.fileSize < 1000 || rec.durationSec < 1 -> {
+                    if (f.exists()) f.delete()
+                    rec.filePath = ""; rec.mp3Path = ""; rec.fileSize = 0
+                    rec.kind = "log"; rec.uploadState = "none"
+                    rec.note = "Cuộc gọi quá ngắn hoặc máy không ghi được tiếng" +
+                        (if (mr.error.isNotEmpty()) " (${mr.error})" else "") +
+                        "; chỉ lưu nhật ký. Hãy kiểm tra micro trong app."
+                }
+                mr.stats.isSilent -> {
+                    rec.note = "⚠️ Bản ghi gần như im lặng (${rec.audioInfo}). " +
+                        "Lần sau hãy bật loa ngoài; nếu vẫn im, vào Kiểm tra micro chọn nguồn khác."
+                }
             }
+            // Nguồn ghi tốt trên máy này thì nhớ lại để lần sau ưu tiên.
+            if (ok && !mr.stats.isSilent && mr.stats.sourceUsed.isNotEmpty())
+                store.setStr("bestAudioSource", mr.stats.sourceUsed)
             store.addRecord(rec)
             if (rec.uploadState == "pending") DriveUploadJob.schedule(this)
         }

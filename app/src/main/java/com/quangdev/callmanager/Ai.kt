@@ -13,12 +13,16 @@ import java.net.URL
  */
 object Ai {
     fun transcribeAndSummarize(store: Store, r: CallRecord): Pair<String, String> {
-        val file = File(r.filePath)
+        // Ưu tiên file MP3 (nhẹ, AI nghe tốt); video dùng MP3 tiếng đi kèm nếu có.
+        val file = when {
+            r.mp3Path.isNotEmpty() && File(r.mp3Path).exists() -> File(r.mp3Path)
+            else -> File(r.filePath)
+        }
         if (!file.exists()) throw IllegalStateException("Bản ghi không còn trên máy")
         if (file.length() > 18_000_000)
             throw IllegalStateException("File lớn hơn 18 MB, hãy cắt ngắn hoặc dùng máy chủ AI trung gian")
         val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
-        val mime = if (r.kind == "video") "video/mp4" else "audio/mp4"
+        val mime = if (file.extension.equals("mp3", true)) "audio/mpeg" else "video/mp4"
         val prompt = "Bạn là trợ lý ghi chép cuộc gọi bán hàng/chăm sóc khách hàng bằng tiếng Việt. " +
             "Hãy nghe bản ghi và trả lời đúng định dạng:\n" +
             "===VAN_BAN===\n<toàn văn hội thoại, ghi rõ Người gọi/Người nghe nếu phân biệt được>\n" +

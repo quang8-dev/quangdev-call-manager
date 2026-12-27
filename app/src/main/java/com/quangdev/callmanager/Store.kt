@@ -37,7 +37,10 @@ data class CallRecord(
     var driveFileId: String = "",
     var uploadedAt: Long = 0,
     var uploadError: String = "",
-    var localDeleted: Boolean = false
+    var localDeleted: Boolean = false,
+    var mp3Path: String = "",          // file MP3 đi kèm (video) hoặc chính file ghi âm
+    var bitrateKbps: Int = 0,
+    var audioInfo: String = ""         // nguồn âm thanh/mức tín hiệu khi ghi
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id); put("employeeId", employeeId); put("employeeName", employeeName)
@@ -47,6 +50,7 @@ data class CallRecord(
         put("important", important); put("transcript", transcript); put("summary", summary)
         put("uploadState", uploadState); put("driveFileId", driveFileId); put("uploadedAt", uploadedAt)
         put("uploadError", uploadError); put("localDeleted", localDeleted)
+        put("mp3Path", mp3Path); put("bitrateKbps", bitrateKbps); put("audioInfo", audioInfo)
     }
     companion object {
         fun fromJson(o: JSONObject) = CallRecord(
@@ -60,7 +64,9 @@ data class CallRecord(
             important = o.optBoolean("important"), transcript = o.optString("transcript"),
             summary = o.optString("summary"), uploadState = o.optString("uploadState", "pending"),
             driveFileId = o.optString("driveFileId"), uploadedAt = o.optLong("uploadedAt"),
-            uploadError = o.optString("uploadError"), localDeleted = o.optBoolean("localDeleted")
+            uploadError = o.optString("uploadError"), localDeleted = o.optBoolean("localDeleted"),
+            mp3Path = o.optString("mp3Path"), bitrateKbps = o.optInt("bitrateKbps"),
+            audioInfo = o.optString("audioInfo")
         )
     }
 }
@@ -199,7 +205,7 @@ object Fmt {
     }
     fun driveFileName(r: CallRecord): String {
         val who = r.contact.ifEmpty { r.number }.ifEmpty { "khong-ro" }
-        val ext = if (r.kind == "video") "mp4" else "m4a"
+        val ext = if (r.kind == "video") "mp4" else "mp3"
         return "${safeName(r.employeeName.ifEmpty { "nhan-vien" })}_${safeName(r.app)}_${safeName(who)}_${stamp(r.startedAt)}.$ext"
     }
     fun noAccent(s: String): String = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
