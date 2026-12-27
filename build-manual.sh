@@ -24,7 +24,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 1 --version-name 0.1 \
+  --version-code 2 --version-name 0.1.1 \
   "$OUT/res.zip"
 
 if find "$OUT/gen" -name '*.java' | grep -q .; then
@@ -47,9 +47,14 @@ if [ ! -f "$OUT/debug.keystore" ]; then
     -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
     -validity 10000 -dname "CN=Android Debug,O=QuangDev,C=VN" >/dev/null 2>&1
 fi
-APK="$DIST/QuangDevCallManager-v0.1.apk"
+APK="$DIST/QuangDevCallManager-v0.1.1.apk"
+# Ky du v1+v2+v3 de tuong thich toi da (mot so may realme/Oppo bao
+# "ung dung chua duoc cai dat" voi APK chi ky v2/v3 khi cai tu Files/Zalo).
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
-  --key-pass pass:android --out "$APK" "$OUT/app-aligned.apk"
-"$BT/apksigner" verify --print-certs "$APK" | head -3
+  --key-pass pass:android \
+  --min-sdk-version 21 --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+  --out "$APK" "$OUT/app-aligned.apk"
+"$BT/apksigner" verify --verbose --min-sdk-version 21 --print-certs "$APK"
+"$BT/zipalign" -c -v 4 "$APK" | tail -2
 "$BT/aapt" dump badging "$APK" | head -5
 ls -la "$APK"
