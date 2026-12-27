@@ -60,7 +60,7 @@ Bấm một bản ghi để: nghe/xem lại, sửa tên khách/số/thẻ khách
 Dung lượng từng file và tổng dung lượng hiện trong Tổng quan.
 """.trimIndent()),
         GuideSection("8. Google Drive: tạo OAuth Client (làm một lần)", """
-App tải lên Drive bằng tài khoản Google của công ty, phạm vi drive.file (chỉ chạm file do app tạo). Cần tạo OAuth Client ID loại Android một lần:
+App tải MP3 lên Drive bằng tài khoản Google của Phùng/công ty (Phùng tự đăng nhập trong app, app không nhúng credential/token), phạm vi drive.file (chỉ chạm file do app tạo). Cần tạo OAuth Client ID loại Android một lần:
 1) Vào console.cloud.google.com bằng tài khoản Google công ty → tạo project "QuangDev Call Manager".
 2) APIs & Services → Library → bật Google Drive API.
 3) OAuth consent screen: chọn Internal (nếu Google Workspace) hoặc External + thêm email nhân viên vào Test users; điền tên app.
@@ -71,7 +71,7 @@ Không gửi Client ID/mật khẩu cho ai qua chat; Client ID không phải m�
 """.trimIndent()),
         GuideSection("9. Tải Drive tự động & giữ 30 ngày", """
 • Bật "Tự tải lên khi có Wi-Fi": app xếp hàng và tải khi có Wi-Fi/mạng không giới hạn, kể cả khi app đóng (việc nền hệ thống).
-• Thư mục Drive: QuangDev Call Manager/<Tên nhân viên>/<yyyy-MM>/, tên file: NhanVien_UngDung_KhachHang_yyyyMMdd-HHmmss.mp3 (video .mp4 kèm file .mp3 tiếng đi kèm).
+• Thư mục Drive: QuangDev Call Manager/<Tên nhân viên>/<yyyy-MM>/, tên file: NhanVien_UngDung_KhachHang_yyyyMMdd-HHmmss.mp3. Video cuộc gọi tự chuyển tiếng sang MP3 và tự tải MP3 lên Drive khi có Wi-Fi; MP4 hình giữ trên điện thoại theo thời gian lưu, chỉ tải MP4 khi quản trị bật riêng trong Drive & AI.
 • Trạng thái từng bản ghi: Chờ tải / Đang tải / Đã tải / Lỗi (kèm lý do, bấm Thử lại).
 • Giữ trên điện thoại: mặc định 30 ngày sau khi đã tải lên Drive thì tự xóa bản trên máy (chỉnh số ngày trong Drive & AI; 0 = giữ mãi). Bản chưa tải thành công KHÔNG bao giờ bị xóa tự động.
 • Nút "Tải ngay" tải thủ công kể cả 4G.
@@ -80,7 +80,7 @@ Không gửi Client ID/mật khẩu cho ai qua chat; Client ID không phải m�
 Mở một bản ghi → 🤖 Chuyển văn bản & tóm tắt. Hai cách cấu hình trong Drive & AI:
 • Key Gemini riêng: tự tạo tại aistudio.google.com/apikey, dán vào app (lưu mã hoá AndroidKeyStore, không hiện lại). Model mặc định gemini-3.8-flash.
 • Máy chủ AI trung gian QuangDev: nhập địa chỉ máy chủ + mã lớp do quản trị cấp; key nằm trên máy chủ, nhân viên không thấy key.
-Kết quả gồm toàn văn hội thoại + tóm tắt (nhu cầu khách, điều đã chốt, việc cần làm tiếp), gắn với bản ghi và tìm kiếm được.
+Kết quả gồm toàn văn hội thoại + tóm tắt + điểm AI chấm cuộc gọi 0-10 theo tiêu chí bán hàng, điểm mạnh/yếu, từ cấm đã dùng, nhu cầu khách và việc cần làm tiếp; gắn với bản ghi và tìm kiếm được. Danh sách từ cấm sửa trong Drive & AI → Quản trị.
 Ngoài ra nút 🎙 Đọc ghi chú bằng giọng nói dùng nhận dạng giọng nói của máy để nhập ghi chú nhanh.
 Chi phí AI tính theo tài khoản/key của công ty; file trên 18 MB cần cắt ngắn hoặc dùng máy chủ trung gian.
 """.trimIndent()),
@@ -98,6 +98,26 @@ Báo cáo gồm cả cuộc gọi chỉ có nhật ký (không ghi được âm)
 • Ghi hình video cần đồng ý MediaProjection mỗi phiên theo quy định Android, không bỏ qua được.
 • App không lên được CH Play với tính năng ghi âm cuộc gọi theo chính sách Google; cài nội bộ bằng file APK.
 • Kiểm chứng bắt buộc: thử trên đúng mẫu điện thoại sẽ giao cho nhân viên, từng ứng dụng gọi, loa ngoài/tai nghe, trước khi triển khai toàn đội.
+""".trimIndent()),
+        GuideSection("14. CRM, cảnh báo & máy chủ tập trung", """CRM, hẹn gọi lại, kịch bản, KPI (v0.3)
+• Mục CRM khách: thêm khách với nhiều số điện thoại + Zalo/Messenger/Telegram của cùng một khách, trạng thái Mới/Đang chăm sóc/Tiềm năng/Đã chốt/Từ chối/Hẹn gọi lại, thẻ và ghi chú nhu cầu.
+• Đồng bộ danh bạ máy gộp khách theo số điện thoại. Bản ghi tự gắn khách theo số hoặc tên/tài khoản ứng dụng.
+• Hẹn gọi lại: chọn giờ, app nhắc bằng thông báo; việc quá hạn hiện đỏ trong CRM.
+• Kịch bản cuộc gọi + checklist tick từng mục, lưu kết quả vào ghi chú bản ghi mới nhất; tự thêm/sửa kịch bản.
+• Tìm kiếm thông minh trong Bản ghi: theo nội dung văn bản AI, số, tên, thẻ và lọc cảm xúc Tích cực/Trung tính/Tiêu cực.
+• Báo cáo: KPI/xếp hạng nhân viên, giờ vàng gọi khách, xuất KPI CSV, báo cáo PDF và Excel.
+
+15. Cảnh báo quản trị & chống tắt ghi âm (v0.4)
+• Đặt PIN quản trị riêng trong Drive & AI → Quản trị: tắt theo dõi/ghi âm, xoá bản ghi, đổi cài đặt nhạy cảm phải nhập PIN này.
+• Xoá bản ghi vào thùng rác 30 ngày, khôi phục được; xoá hẳn cần PIN quản trị. Mọi thao tác nhạy cảm ghi nhật ký thao tác.
+• Cảnh báo Telegram/email khi lâu không gọi, gọi nhỡ chưa gọi lại, sắp hết dung lượng, chưa tải Drive quá 24 giờ, dịch vụ ghi âm bị tắt. Telegram: tạo bot với @BotFather lấy token, lấy chat ID; email Gmail dùng mật khẩu ứng dụng. Token/mật khẩu lưu mã hoá trên máy.
+
+16. Máy chủ quản lý tập trung (v0.5)
+• Chạy QuangDev Call Server trên laptop/VPS theo README kèm gói máy chủ, đặt mật khẩu quản trị lần đầu trên web.
+• Trên web quản trị tạo mã kết nối cho từng máy/nhân viên, nhập địa chỉ máy chủ + mã vào app mục Drive & AI → Máy chủ tập trung.
+• App tự báo máy đang hoạt động và tải MP3 lên máy chủ; quản trị xem bản ghi/báo cáo toàn đội, nghe MP3 trên web, thu hồi máy khi nhân viên nghỉ.
+• Mã hoá bản ghi trước khi tải (tuỳ chọn): tạo khoá một lần, mọi máy dùng cùng khoá, quản trị lưu giữ khoá; mất khoá không giải mã được.
+• Sao lưu: nút Sao lưu toàn bộ bản ghi MP3 tạo zip chia sẻ sang thư mục mạng/Drive; máy chủ cũng sao lưu sang thư mục/UNC và xuất zip trên web.
 """.trimIndent()),
         GuideSection("13. Xử lý lỗi thường gặp", """
 • Không ghi âm cuộc gọi thường: kiểm tra quyền Micro + Điện thoại, tắt tối ưu pin, bật Tự khởi động; thử nút Ghi âm thử.

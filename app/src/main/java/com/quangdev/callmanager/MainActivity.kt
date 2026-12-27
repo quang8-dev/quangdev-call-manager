@@ -281,6 +281,12 @@ class MainActivity : Activity() {
         io.execute {
             try { RecorderService.syncCallLog(this) } catch (_: Throwable) {}
             try { Alerts.runCheck(this) } catch (_: Throwable) {}
+            try {
+                if (ServerSync.isConnected(store)) {
+                    ServerSync.heartbeat(this, store)
+                    ServerSync.uploadPending(this, store)
+                }
+            } catch (_: Throwable) {}
         }
         try { render() } catch (e: Throwable) {
             try { CrashLog.write(this, "Vẽ màn hình chính", e) } catch (_: Exception) {}
@@ -300,7 +306,7 @@ class MainActivity : Activity() {
         }
         header.addView(tv("📞 QuangDev Call Manager", 20f, Color.WHITE, true))
         val emp = store.deviceEmployee()
-        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.4 nội bộ · ghi âm MP3",
+        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.5 nội bộ · ghi âm MP3",
             13f, Color.rgb(180, 200, 230)))
         root.addView(header)
 
@@ -1014,6 +1020,119 @@ class MainActivity : Activity() {
             }.setNegativeButton("Huỷ", null).show()
     }
 
+    // ---------- Máy chủ tập trung & sao lưu ----------
+    private fun serverCard(): View {
+        val c = card()
+        c.addView(tv("🖥 Máy chủ quản lý tập trung", 17f, navy, true))
+        c.addView(tv(if (ServerSync.isConnected(store))
+            "Đã kết nối máy chủ · nhân viên: ${store.getStr("serverEmployeeName")} · " +
+                "báo hoạt động gần nhất: ${store.getStr("serverLastHeartbeat").toLongOrNull()?.let { Fmt.dateTime(it) } ?: "chưa"}"
+            else "Chưa kết nối. Chạy QuangDev Call Server trên laptop/VPS, tạo mã kết nối cho máy này trên web quản trị rồi nhập vào đây.",
+            14f, muted))
+        val url = input("Địa chỉ máy chủ (http://192.168.1.10:8765 hoặc https://…)",
+            store.getStr("serverUrl"))
+        val pair = input("Mã kết nối từng máy (XXXX-XXXX-XXXX)")
+        c.addView(url); c.addView(pair)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(btn("Kiểm tra máy chủ") {
+            store.setStr("serverUrl", url.text.toString().trim())
+            io.execute {
+                val msg = try { ServerSync.health(store) } catch (e: Exception) { "Lỗi: ${e.message}" }
+                runOnUiThread { toast(msg) }
+            }
+        })
+        row.addView(btn("Kết nối bằng mã", primary = true) {
+            store.setStr("serverUrl", url.text.toString().trim())
+            val code = pair.text.toString().trim()
+            if (code.isEmpty()) { toast("Nhập mã kết nối do quản trị cấp"); return@btn }
+            io.execute {
+                val msg = try { ServerSync.enroll(this, store, code) }
+                    catch (e: Exception) { "Kết nối lỗi: ${e.message}" }
+                runOnUiThread { toast(msg); render() }
+            }
+        })
+        c.addView(row)
+        val pendingServer = store.activeRecords().count {
+            it.serverUploadedAt == 0L && it.kind != "log" && it.filePath.isNotEmpty()
+        }
+        c.addView(tv("Bản ghi MP3 chưa lên máy chủ: $pendingServer", 14f, muted))
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(btn("⬆ Tải MP3 lên máy chủ", primary = true) {
+            io.execute {
+                val msg = try {
+                    ServerSync.heartbeat(this, store)
+                    val (ok, fail) = ServerSync.uploadPending(this, store)
+                    "Máy chủ: tải $ok bản ghi, lỗi $fail"
+                } catch (e: Exception) { "Máy chủ lỗi: ${e.message}" }
+                runOnUiThread { toast(msg); render() }
+            }
+        })
+        row2.addView(btn("Ngắt kết nối", danger = true) {
+            confirm("Ngắt kết nối máy chủ?", "Token máy này bị xoá khỏi app; quản trị nên thu hồi máy trên web.", "Ngắt") {
+                store.remove("serverTokenEnc"); store.remove("serverDeviceId")
+                Audit.log(store, "Ngắt kết nối máy chủ")
+                render()
+            }
+        })
+        c.addView(row2)
+        c.addView(switchRow("Mã hoá bản ghi trước khi tải máy chủ",
+            "AES-GCM bằng khoá riêng của đội; máy chủ không nghe trực tiếp được",
+            store.getBool("encryptBeforeUpload", false)) { v ->
+            if (v && Crypto.decrypt(store.getStr("recordEncKeyEnc")).isEmpty()) {
+                toast("Hãy tạo khoá mã hoá trước")
+                render()
+            } else store.setBool("encryptBeforeUpload", v)
+        })
+        c.addView(btn("🔑 Tạo khoá mã hoá bản ghi") {
+            confirm("Tạo khoá mã hoá mới?",
+                "Khoá hiện một lần để quản trị lưu giữ. Mất khoá là không giải mã được bản ghi đã tải. " +
+                    "Mọi máy trong đội phải dùng cùng một khoá.", "Tạo khoá") {
+                val key = ServerSync.generateEncryptionKey(store)
+                AlertDialog.Builder(this).setTitle("Khoá mã hoá (lưu giữ cẩn thận)")
+                    .setMessage(key)
+                    .setPositiveButton("Đã lưu", null).show()
+            }
+        })
+        c.addView(btn("💾 Sao lưu toàn bộ bản ghi MP3 (zip)") {
+            io.execute {
+                try {
+                    val bos = java.io.ByteArrayOutputStream()
+                    java.util.zip.ZipOutputStream(bos).use { zip ->
+                        for (r in store.activeRecords()) {
+                            val f = when {
+                                r.mp3Path.isNotEmpty() && File(r.mp3Path).exists() -> File(r.mp3Path)
+                                r.filePath.endsWith(".mp3", true) && File(r.filePath).exists() -> File(r.filePath)
+                                else -> null
+                            } ?: continue
+                            zip.putNextEntry(java.util.zip.ZipEntry(
+                                "${Fmt.safeName(r.employeeName)}/${Fmt.month(r.startedAt)}/${f.name}"))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                        }
+                        zip.putNextEntry(java.util.zip.ZipEntry("bao-cao.csv"))
+                        zip.write(Report.csv(store.activeRecords()).toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                    }
+                    val uri = saveToDownloads(
+                        "sao-luu-call-manager-${Fmt.stamp(System.currentTimeMillis())}.zip",
+                        "application/zip", bos.toByteArray())
+                    runOnUiThread {
+                        toast("Đã lưu zip sao lưu vào Downloads, chia sẻ sang thư mục mạng/Drive được")
+                        val i = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/zip"; putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        expectReturn = true
+                        startActivity(Intent.createChooser(i, "Sao lưu sang thư mục mạng/Drive"))
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Sao lưu lỗi: ${e.message}") }
+                }
+            }
+        })
+        return c
+    }
+
     // ---------- PIN quản trị / chống tắt ghi âm ----------
     private fun requireAdmin(action: String, onOk: () -> Unit) {
         if (!store.hasAdminPin() || adminUnlocked) { onOk(); return }
@@ -1638,6 +1757,7 @@ class MainActivity : Activity() {
             toast("Đã lưu model")
         })
         content.addView(ai)
+        content.addView(serverCard())
         content.addView(adminAlertsCard())
     }
 
