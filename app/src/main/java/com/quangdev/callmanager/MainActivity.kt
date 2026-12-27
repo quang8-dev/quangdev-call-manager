@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private var searchQuery = ""
     private var filterApp = "Tất cả"
     private var filterEmployee = "Tất cả"
+    private var filterSentiment = "Tất cả"
     private var period = "week"
     private var player: MediaPlayer? = null
     private var micTestRecorder: Mp3Recorder? = null
@@ -295,12 +296,12 @@ class MainActivity : Activity() {
         }
         header.addView(tv("📞 QuangDev Call Manager", 20f, Color.WHITE, true))
         val emp = store.deviceEmployee()
-        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.2 nội bộ · ghi âm MP3",
+        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.3 nội bộ · ghi âm MP3",
             13f, Color.rgb(180, 200, 230)))
         root.addView(header)
 
         val tabs = listOf("home" to "🏠 Tổng quan", "records" to "🎙 Bản ghi",
-            "employees" to "👥 Nhân viên", "report" to "📊 Báo cáo",
+            "employees" to "👥 Nhân viên", "crm" to "🤝 CRM khách", "report" to "📊 Báo cáo",
             "drive" to "☁️ Drive & AI", "guide" to "📖 Hướng dẫn")
         val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for ((key, label) in tabs) {
@@ -318,6 +319,7 @@ class MainActivity : Activity() {
             "home" -> homeTab(content)
             "records" -> recordsTab(content)
             "employees" -> employeesTab(content)
+            "crm" -> crmTab(content)
             "report" -> reportTab(content)
             "drive" -> driveTab(content)
             "guide" -> guideTab(content)
@@ -689,6 +691,12 @@ class MainActivity : Activity() {
             choose("Lọc theo nhân viên",
                 listOf("Tất cả") + store.employees().map { it.name }) { filterEmployee = it; render() }
         })
+        frow.addView(btn("Cảm xúc: $filterSentiment") {
+            choose("Lọc theo cảm xúc cuộc gọi",
+                listOf("Tất cả", "Tích cực", "Trung tính", "Tiêu cực", "Chưa rõ")) {
+                filterSentiment = it; render()
+            }
+        })
         frow.addView(btn("Tìm", primary = true) { searchQuery = search.text.toString(); render() })
         content.addView(frow)
 
@@ -696,6 +704,7 @@ class MainActivity : Activity() {
         val list = store.records().filter { r ->
             (filterApp == "Tất cả" || r.app == filterApp) &&
             (filterEmployee == "Tất cả" || r.employeeName == filterEmployee) &&
+            (filterSentiment == "Tất cả" || Crm.sentimentOf(r) == filterSentiment) &&
             (q.isEmpty() || Fmt.noAccent("${r.contact} ${r.number} ${r.tag} ${r.note} ${r.transcript} ${r.summary} ${r.employeeName}").contains(q))
         }
         content.addView(tv("${list.size} bản ghi", 14f, muted, true))
@@ -711,6 +720,7 @@ class MainActivity : Activity() {
                 "pending" -> "🕐 Chờ tải Drive"; "error" -> "⚠️ Lỗi tải Drive"
                 else -> if (r.kind == "log") "Chỉ nhật ký" else ""
             }
+            c.addView(tv("Cảm xúc: ${Crm.sentimentOf(r)}${Crm.matchCustomer(store, r)?.let { " · 🤝 ${it.name} (${it.status})" } ?: ""}", 13f, muted))
             c.addView(tv("$state${if (r.fileSize > 0) " · ${Fmt.size(r.fileSize)}" else ""}${if (r.localDeleted) " · đã xoá bản trên máy" else ""}${if (r.tag.isNotEmpty()) " · 🏷 ${r.tag}" else ""}", 13f, muted))
             if (r.summary.isNotEmpty()) c.addView(tv(r.summary.take(160), 13f, ink))
             c.setOnClickListener { recordDetail(r.id) }
@@ -952,6 +962,233 @@ class MainActivity : Activity() {
             }.setNegativeButton("Huỷ", null).show()
     }
 
+    // ---------- CRM khách hàng ----------
+    private fun crmTab(content: LinearLayout) {
+        val customers = Crm.customers(store)
+        val tasks = Crm.tasks(store)
+        val due = tasks.filter { !it.done && it.dueAt <= System.currentTimeMillis() + 86400000 }
+        val head = card()
+        head.addView(tv("🤝 CRM khách hàng", 17f, navy, true))
+        head.addView(tv("${customers.size} khách · ${tasks.count { !it.done }} việc chưa xong · ${due.size} việc đến hạn trong 24 giờ", 14f, muted))
+        val hrow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        hrow.addView(btn("➕ Thêm khách", primary = true) { customerDialog(null) })
+        hrow.addView(btn("Đồng bộ danh bạ máy") {
+            if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
+                toast("Hãy cấp quyền Danh bạ trong Cấp quyền cơ bản"); return@btn
+            }
+            io.execute {
+                try {
+                    val (added, updated) = Crm.importContacts(this, store)
+                    runOnUiThread { toast("Danh bạ: thêm $added khách, cập nhật $updated"); render() }
+                } catch (e: Exception) {
+                    runOnUiThread { toast("Đồng bộ danh bạ lỗi: ${e.message}") }
+                }
+            }
+        })
+        head.addView(hrow)
+        content.addView(head)
+
+        if (due.isNotEmpty()) {
+            val tc = card()
+            tc.addView(tv("⏰ Việc cần làm / hẹn gọi lại", 16f, navy, true))
+            for (t in due.take(20)) {
+                val overdue = t.dueAt < System.currentTimeMillis()
+                tc.addView(tv("${if (overdue) "🔴 Quá hạn" else "🟡"} ${t.title} · ${t.customerName} · ${Fmt.dateTime(t.dueAt)}", 14f, ink))
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                row.addView(btn("✅ Xong") {
+                    val all = Crm.tasks(store)
+                    all.firstOrNull { it.id == t.id }?.done = true
+                    Crm.saveTasks(store, all); render()
+                })
+                row.addView(btn("📞 Gọi ngay") {
+                    val cust = Crm.customers(store).firstOrNull { it.id == t.customerId }
+                    val phone = cust?.phones?.firstOrNull()
+                    if (phone.isNullOrEmpty()) toast("Khách chưa có số điện thoại")
+                    else {
+                        expectReturn = true
+                        startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone")))
+                    }
+                })
+                tc.addView(row)
+            }
+            content.addView(tc)
+        }
+
+        for (cust in customers.sortedBy { it.name.lowercase() }.take(200)) {
+            val c = card()
+            val calls = store.records().count { Crm.matchCustomer(store, it)?.id == cust.id }
+            c.addView(tv("🤝 ${cust.name} · ${cust.status}", 16f, navy, true))
+            c.addView(tv("SĐT: ${cust.phones.joinToString(", ").ifEmpty { "—" }}" +
+                (if (cust.zalo.isNotEmpty()) "\nZalo: ${cust.zalo}" else "") +
+                (if (cust.messenger.isNotEmpty()) "\nMessenger: ${cust.messenger}" else "") +
+                (if (cust.telegram.isNotEmpty()) "\nTelegram: ${cust.telegram}" else "") +
+                "\n$calls cuộc gọi đã gắn · phụ trách: ${cust.ownerEmployee.ifEmpty { "—" }}" +
+                (if (cust.tags.isNotEmpty()) " · 🏷 ${cust.tags}" else "") +
+                (if (cust.nextCallAt > 0) "\nHẹn gọi lại: ${Fmt.dateTime(cust.nextCallAt)}" else ""),
+                13f, muted))
+            if (cust.note.isNotEmpty()) c.addView(tv(cust.note.take(160), 13f, ink))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(btn("Sửa / trạng thái") { customerDialog(cust) })
+            row.addView(btn("⏰ Hẹn gọi lại") { scheduleCallDialog(cust) })
+            row.addView(btn("📞 Gọi") {
+                val phone = cust.phones.firstOrNull()
+                if (phone.isNullOrEmpty()) toast("Khách chưa có số điện thoại")
+                else {
+                    expectReturn = true
+                    startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$phone")))
+                }
+            })
+            c.addView(row)
+            content.addView(c)
+        }
+
+        val sc = card()
+        sc.addView(tv("📜 Kịch bản cuộc gọi & checklist", 16f, navy, true))
+        for (script in Crm.scripts(store)) {
+            sc.addView(tv(script.name, 15f, ink, true))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(btn("Xem / dùng checklist") { scriptDialog(script) })
+            row.addView(btn("Sửa") { scriptEditDialog(script) })
+            sc.addView(row)
+        }
+        sc.addView(btn("➕ Thêm kịch bản", primary = true) { scriptEditDialog(null) })
+        content.addView(sc)
+    }
+
+    private fun customerDialog(existing: Customer?) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+        }
+        val name = input("Tên khách hàng", existing?.name ?: "")
+        val phones = input("Số điện thoại (nhiều số cách nhau dấu phẩy)",
+            existing?.phones?.joinToString(", ") ?: "")
+        val zalo = input("Zalo (tên/số)", existing?.zalo ?: "")
+        val messenger = input("Messenger", existing?.messenger ?: "")
+        val telegram = input("Telegram", existing?.telegram ?: "")
+        val tags = input("Thẻ (VD: VIP, bảo hành)", existing?.tags ?: "")
+        val note = input("Ghi chú nhu cầu khách", existing?.note ?: "", multi = true)
+        var status = existing?.status ?: "Mới"
+        val statusBtn = btn("Trạng thái: $status") {
+            choose("Trạng thái khách", Customer.STATUSES) { status = it; toast("Trạng thái: $it") }
+        }
+        listOf(name, phones, zalo, messenger, telegram, tags, note).forEach { layout.addView(it) }
+        layout.addView(statusBtn)
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Thêm khách hàng" else "Sửa khách hàng")
+            .setView(ScrollView(this).apply { addView(layout) })
+            .setPositiveButton("Lưu") { _, _ ->
+                if (name.text.toString().isBlank()) { toast("Nhập tên khách"); return@setPositiveButton }
+                val list = Crm.customers(store)
+                val cust = existing?.let { e -> list.first { it.id == e.id } }
+                    ?: Customer().also { list.add(it) }
+                cust.name = name.text.toString().trim()
+                cust.phones = phones.text.toString().split(",").map { it.trim() }
+                    .filter { it.isNotEmpty() }.toMutableList()
+                cust.zalo = zalo.text.toString().trim()
+                cust.messenger = messenger.text.toString().trim()
+                cust.telegram = telegram.text.toString().trim()
+                cust.tags = tags.text.toString().trim()
+                cust.note = note.text.toString().trim()
+                cust.status = status
+                if (cust.ownerEmployee.isEmpty())
+                    cust.ownerEmployee = store.deviceEmployee()?.name ?: ""
+                Crm.saveCustomers(store, list)
+                toast("Đã lưu khách hàng"); render()
+            }
+            .setNegativeButton("Huỷ", null)
+            .apply {
+                if (existing != null) setNeutralButton("Xoá khách") { _, _ ->
+                    Crm.saveCustomers(store, Crm.customers(store).filter { it.id != existing.id })
+                    toast("Đã xoá khách"); render()
+                }
+            }
+            .show()
+    }
+
+    private fun scheduleCallDialog(cust: Customer) {
+        val options = listOf("Sau 1 giờ" to 3600000L, "Tối nay 19:00" to -1L,
+            "Ngày mai 09:00" to -2L, "Sau 3 ngày" to 3L * 86400000, "Sau 1 tuần" to 7L * 86400000)
+        choose("Hẹn gọi lại ${cust.name}", options.map { it.first }) { label ->
+            val offset = options.first { it.first == label }.second
+            val cal = java.util.Calendar.getInstance()
+            val dueAt = when (offset) {
+                -1L -> { cal.set(java.util.Calendar.HOUR_OF_DAY, 19); cal.set(java.util.Calendar.MINUTE, 0)
+                    if (cal.timeInMillis <= System.currentTimeMillis()) cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                    cal.timeInMillis }
+                -2L -> { cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+                    cal.set(java.util.Calendar.HOUR_OF_DAY, 9); cal.set(java.util.Calendar.MINUTE, 0)
+                    cal.timeInMillis }
+                else -> System.currentTimeMillis() + offset
+            }
+            val task = CrmTask(customerId = cust.id, customerName = cust.name,
+                title = "Gọi lại khách ${cust.name}", dueAt = dueAt,
+                employeeName = store.deviceEmployee()?.name ?: "")
+            val all = Crm.tasks(store); all.add(task); Crm.saveTasks(store, all)
+            val customers = Crm.customers(store)
+            customers.firstOrNull { it.id == cust.id }?.apply {
+                nextCallAt = dueAt; if (status != "Đã chốt") status = "Hẹn gọi lại"
+            }
+            Crm.saveCustomers(store, customers)
+            Crm.scheduleReminder(this, task)
+            toast("Đã hẹn gọi lại ${Fmt.dateTime(dueAt)}, app sẽ nhắc")
+            render()
+        }
+    }
+
+    private fun scriptDialog(script: CallScript) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), dp(10))
+        }
+        layout.addView(tv(script.body, 15f, ink))
+        layout.addView(tv("Checklist (tick khi đã làm):", 15f, navy, true))
+        val checks = mutableListOf<android.widget.CheckBox>()
+        for (item in script.checklist) {
+            val cb = android.widget.CheckBox(this).apply { text = item; textSize = 15f }
+            checks.add(cb); layout.addView(cb)
+        }
+        AlertDialog.Builder(this).setTitle("📜 ${script.name}")
+            .setView(ScrollView(this).apply { addView(layout) })
+            .setPositiveButton("Lưu vào ghi chú bản ghi mới nhất") { _, _ ->
+                val done = script.checklist.filterIndexed { i, _ -> checks[i].isChecked }
+                val latest = store.records().firstOrNull()
+                if (latest == null) toast("Chưa có bản ghi nào")
+                else {
+                    latest.note = (latest.note + "\n[Kịch bản ${script.name}] Đã làm: " +
+                        done.joinToString("; ")).trim()
+                    store.updateRecord(latest)
+                    toast("Đã lưu checklist vào bản ghi mới nhất")
+                }
+            }
+            .setNegativeButton("Đóng", null).show()
+    }
+
+    private fun scriptEditDialog(existing: CallScript?) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+        }
+        val name = input("Tên kịch bản", existing?.name ?: "")
+        val body = input("Nội dung kịch bản", existing?.body ?: "", multi = true)
+        val checklist = input("Checklist, mỗi dòng một mục",
+            existing?.checklist?.joinToString("\n") ?: "", multi = true)
+        layout.addView(name); layout.addView(body); layout.addView(checklist)
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Thêm kịch bản" else "Sửa kịch bản")
+            .setView(ScrollView(this).apply { addView(layout) })
+            .setPositiveButton("Lưu") { _, _ ->
+                if (name.text.toString().isBlank()) { toast("Nhập tên kịch bản"); return@setPositiveButton }
+                val list = Crm.scripts(store)
+                val script = existing?.let { e -> list.first { it.id == e.id } }
+                    ?: CallScript().also { list.add(it) }
+                script.name = name.text.toString().trim()
+                script.body = body.text.toString().trim()
+                script.checklist = checklist.text.toString().lines()
+                    .map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+                Crm.saveScripts(store, list)
+                toast("Đã lưu kịch bản"); render()
+            }
+            .setNegativeButton("Huỷ", null).show()
+    }
+
     // ---------- Báo cáo ----------
     private fun reportTab(content: LinearLayout) {
         val periods = listOf("today" to "Hôm nay", "week" to "7 ngày", "month" to "30 ngày", "all" to "Tất cả")
@@ -971,9 +1208,100 @@ class MainActivity : Activity() {
         summary.addView(erow)
         content.addView(summary)
 
+        val kpiCard = card()
+        kpiCard.addView(tv("🏆 KPI & xếp hạng nhân viên", 16f, navy, true))
+        val kpis = Kpi.byEmployee(records)
+        if (kpis.isEmpty()) kpiCard.addView(tv("Chưa có dữ liệu", 14f, muted))
+        kpis.forEachIndexed { i, k ->
+            kpiCard.addView(tv("${i + 1}. ${k.name} · ${k.calls} cuộc · ${Fmt.duration(k.seconds)} · " +
+                "trung bình ${Fmt.duration(k.avgSec)} · nghe máy ${k.answerRate}% · nhỡ ${k.missed} · điểm ${k.score}",
+                14f, if (i == 0) navy else ink, i == 0))
+        }
+        val krow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        krow.addView(btn("Xuất KPI Excel/CSV", primary = true) {
+            io.execute {
+                try {
+                    val uri = saveToDownloads(
+                        "kpi-nhan-vien-${Fmt.stamp(System.currentTimeMillis())}.csv",
+                        "text/csv", Kpi.kpiCsv(records).toByteArray(Charsets.UTF_8))
+                    runOnUiThread {
+                        toast("Đã lưu KPI vào Downloads/QuangDevCallManager")
+                        val i = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/csv"; putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        expectReturn = true
+                        startActivity(Intent.createChooser(i, "Chia sẻ KPI"))
+                    }
+                } catch (e: Exception) { runOnUiThread { toast("Xuất KPI lỗi: ${e.message}") } }
+            }
+        })
+        krow.addView(btn("Xuất báo cáo PDF") { exportPdfReport(records) })
+        kpiCard.addView(krow)
+        content.addView(kpiCard)
+        content.addView(barChartCard("⏰ Giờ vàng gọi khách (số cuộc theo giờ)", Kpi.goldenHours(records)))
         content.addView(barChartCard("14 ngày gần nhất (số cuộc gọi)", Report.byDay(store.records())))
         content.addView(barChartCard("Theo nhân viên", Report.byEmployee(records)))
         content.addView(barChartCard("Theo ứng dụng", Report.byApp(records)))
+    }
+
+
+    private fun exportPdfReport(records: List<CallRecord>) {
+        io.execute {
+            try {
+                val doc = android.graphics.pdf.PdfDocument()
+                val paint = android.graphics.Paint().apply { textSize = 13f; color = ink }
+                val titlePaint = android.graphics.Paint().apply {
+                    textSize = 19f; color = navy; typeface = Typeface.DEFAULT_BOLD
+                }
+                val lines = mutableListOf<String>()
+                lines.add("Tong: ${records.size} cuoc goi - ${Fmt.duration(records.sumOf { it.durationSec })}")
+                lines.add("")
+                lines.add("KPI nhan vien:")
+                for (k in Kpi.byEmployee(records))
+                    lines.add("- ${k.name}: ${k.calls} cuoc, ${Fmt.duration(k.seconds)}, nghe ${k.answerRate}%, diem ${k.score}")
+                lines.add("")
+                lines.add("Gio vang:")
+                for (r in Kpi.goldenHours(records).take(8))
+                    lines.add("- ${r.label}: ${r.calls} cuoc, ${Fmt.duration(r.seconds)}")
+                lines.add("")
+                lines.add("Chi tiet cuoc goi gan nhat:")
+                for (r in records.take(60))
+                    lines.add("- ${Fmt.dateTime(r.startedAt)} ${r.employeeName} ${r.app} " +
+                        "${r.contact.ifEmpty { r.number }} ${Fmt.duration(r.durationSec)}")
+                var pageNo = 1
+                var y = 60f
+                var page = doc.startPage(
+                    android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, pageNo).create())
+                page.canvas.drawText("Bao cao QuangDev Call Manager", 40f, 40f, titlePaint)
+                for (line in lines) {
+                    if (y > 800f) {
+                        doc.finishPage(page); pageNo++; y = 50f
+                        page = doc.startPage(
+                            android.graphics.pdf.PdfDocument.PageInfo.Builder(595, 842, pageNo).create())
+                    }
+                    page.canvas.drawText(line.take(95), 40f, y, paint)
+                    y += 19f
+                }
+                doc.finishPage(page)
+                val bos = java.io.ByteArrayOutputStream()
+                doc.writeTo(bos); doc.close()
+                val uri = saveToDownloads(
+                    "bao-cao-cuoc-goi-${Fmt.stamp(System.currentTimeMillis())}.pdf",
+                    "application/pdf", bos.toByteArray())
+                runOnUiThread {
+                    toast("Đã lưu PDF vào Downloads/QuangDevCallManager")
+                    val i = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/pdf"; putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    expectReturn = true
+                    startActivity(Intent.createChooser(i, "Chia sẻ báo cáo PDF"))
+                }
+            } catch (e: Exception) {
+                runOnUiThread { toast("Xuất PDF lỗi: ${e.message}") }
+            }
+        }
     }
 
     private fun barChartCard(title: String, rows: List<Report.Row>): View {
