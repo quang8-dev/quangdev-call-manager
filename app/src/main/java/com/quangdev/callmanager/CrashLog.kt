@@ -13,7 +13,9 @@ import java.util.Locale
 object CrashLog {
     fun file(ctx: Context): File = File(ctx.filesDir, "crash-log.txt")
 
+    @Volatile private var installed = false
     fun install(ctx: Context) {
+        if (installed) return; installed = true
         val appCtx = ctx.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
@@ -26,7 +28,7 @@ object CrashLog {
         val sw = StringWriter(); error.printStackTrace(PrintWriter(sw))
         val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val text = buildString {
-            append("QuangDev Call Manager v0.1.1\n")
+            append("QuangDev Call Manager v0.6\n")
             append("Thời gian: ").append(time).append('\n')
             append("Máy: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
             append(" · Android ").append(Build.VERSION.RELEASE)
@@ -34,7 +36,7 @@ object CrashLog {
             append("Vị trí: ").append(where).append("\n\n")
             append(sw.toString())
         }
-        file(ctx).writeText(text)
+        file(ctx).writeText(text.take(60000))
     }
 
     fun read(ctx: Context): String =

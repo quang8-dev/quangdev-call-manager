@@ -24,15 +24,15 @@ rm -rf "$OUT"; mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 7 --version-name 0.5 \
+  --version-code 8 --version-name 0.6 \
   "$OUT/res.zip"
 
 if find "$OUT/gen" -name '*.java' | grep -q .; then
-  javac -cp "$ANDROID_JAR" -d "$OUT/classes" $(find "$OUT/gen" -name '*.java')
+  javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/classes" $(find "$OUT/gen" -name '*.java')
 fi
 
 # Bien dich thu vien MP3 jump3r (Java, LGPL) truoc de Kotlin dung duoc
-javac -cp "$ANDROID_JAR" -d "$OUT/classes" $(find app/src/main/java/de -name '*.java')
+javac -encoding UTF-8 -cp "$ANDROID_JAR" -d "$OUT/classes" $(find app/src/main/java/de -name '*.java')
 
 "$TOOLCHAIN/kotlinc/bin/kotlinc" -jvm-target 17 -cp "$ANDROID_JAR:$OUT/classes" \
   -d "$OUT/app-classes.jar" \
@@ -50,7 +50,7 @@ if [ ! -f "$OUT/debug.keystore" ]; then
     -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
     -validity 10000 -dname "CN=Android Debug,O=QuangDev,C=VN" >/dev/null 2>&1
 fi
-APK="$DIST/QuangDevCallManager-v0.5.apk"
+APK="$DIST/QuangDevCallManager-v0.6.apk"
 # Ky du v1+v2+v3 de tuong thich toi da (mot so may realme/Oppo bao
 # "ung dung chua duoc cai dat" voi APK chi ky v2/v3 khi cai tu Files/Zalo).
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \

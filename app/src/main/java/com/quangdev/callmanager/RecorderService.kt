@@ -19,6 +19,7 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 
 /**
  * Dịch vụ nền: theo dõi cuộc gọi điện thoại thường + lệnh ghi âm từ thông báo ứng dụng VoIP.
@@ -38,6 +39,8 @@ class RecorderService : Service() {
     @Suppress("DEPRECATION") private var legacyListener: PhoneStateListener? = null
     private var lastNumber = ""
     private var ringing = false
+    private var recordingApp = ""
+    private var tone: ToneGenerator? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -63,8 +66,12 @@ class RecorderService : Service() {
                 intent.getStringExtra("contact") ?: "",
                 intent.getStringExtra("number") ?: "",
                 intent.getStringExtra("direction") ?: "Không rõ")
-            ACTION_STOP -> stopRecording()
-            ACTION_SYNC_LOG -> Executors.newSingleThreadExecutor().execute { syncCallLog(this) }
+            ACTION_STOP -> {
+                // Chỉ dừng khi lệnh đến từ đúng ứng dụng đang ghi (hoặc bấm tay trong app/thông báo).
+                val from = intent.getStringExtra("app") ?: ""
+                if (from.isEmpty() || from == recordingApp) stopRecording()
+            }
+            ACTION_SYNC_LOG -> io.execute { syncCallLog(this) }
         }
         return START_STICKY
     }
@@ -105,7 +112,7 @@ class RecorderService : Service() {
             TelephonyManager.CALL_STATE_IDLE -> {
                 ringing = false
                 if (current?.app == "Điện thoại") stopRecording()
-                handler.postDelayed({ Executors.newSingleThreadExecutor().execute { syncCallLog(this) } }, 3000)
+                handler.postDelayed({ io.execute { syncCallLog(this) } }, 3000)
             }
         }
     }
@@ -131,7 +138,7 @@ class RecorderService : Service() {
             notifyError("Không ghi âm được ($app): ${mr.error}")
             return
         }
-        recorder = mr; current = rec.apply { filePath = file.absolutePath; mp3Path = file.absolutePath }
+        recorder = mr; recordingApp = app; current = rec.apply { filePath = file.absolutePath; mp3Path = file.absolutePath }
         startedMs = System.currentTimeMillis()
         beep()
         scheduleBeep()
@@ -153,9 +160,8 @@ class RecorderService : Service() {
     private fun beep() {
         if (!store.getBool("beepEnabled", true)) return
         try {
-            val tg = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 60)
+            val tg = tone ?: ToneGenerator(AudioManager.STREAM_VOICE_CALL, 60).also { tone = it }
             tg.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
-            handler.postDelayed({ tg.release() }, 400)
         } catch (_: Exception) {}
     }
 
@@ -163,7 +169,7 @@ class RecorderService : Service() {
     fun stopRecording() {
         val mr = recorder ?: return
         val rec = current
-        recorder = null; current = null
+        recorder = null; current = null; recordingApp = ""
         beepRunnable?.let { handler.removeCallbacks(it) }
         val ok = mr.stop()
         if (rec != null) {
@@ -198,9 +204,14 @@ class RecorderService : Service() {
 
     override fun onDestroy() {
         stopRecording()
+        beepRunnable?.let { handler.removeCallbacks(it) }
+        try { tone?.release() } catch (_: Exception) {}; tone = null
         try {
-            if (Build.VERSION.SDK_INT >= 31) callback?.let { telephony?.registerTelephonyCallback(mainExecutor, it) }
+            if (Build.VERSION.SDK_INT >= 31) callback?.let { telephony?.unregisterTelephonyCallback(it) }
+            @Suppress("DEPRECATION")
+            legacyListener?.let { telephony?.listen(it, PhoneStateListener.LISTEN_NONE) }
         } catch (_: Exception) {}
+        callback = null; legacyListener = null
         super.onDestroy()
     }
 
@@ -237,6 +248,7 @@ class RecorderService : Service() {
     }
 
     companion object {
+        private val io: ExecutorService = Executors.newSingleThreadExecutor()
         const val CHANNEL = "callmanager"
         const val NOTIF_ID = 1001
         const val ACTION_START = "com.quangdev.callmanager.START_RECORD"
@@ -270,7 +282,9 @@ class RecorderService : Service() {
             } catch (_: Throwable) {}
         }
 
-        /** Đồng bộ nhật ký cuộc gọi hệ thống (chỉ siêu dữ liệu) để báo cáo đủ cả cuộc không ghi được. */
+        /** Đồng bộ nhật ký cuộc gọi hệ thống (chỉ siêu dữ liệu) để báo cáo đủ cả cuộc không ghi được.
+         *  Gộp theo lô một lần ghi; bổ sung số/tên/thời lượng cho bản ghi âm cùng thời điểm
+         *  (Android 12+ không trả số qua callback trạng thái cuộc gọi). */
         fun syncCallLog(ctx: Context) {
             val store = Store(ctx)
             try {
@@ -282,22 +296,33 @@ class RecorderService : Service() {
                 ctx.contentResolver.query(uri, cols, "${android.provider.CallLog.Calls.DATE} > ?",
                     arrayOf(since.toString()), "${android.provider.CallLog.Calls.DATE} DESC")?.use { c ->
                     val existing = store.records()
-                    val known = existing.map { it.startedAt / 1000 to it.number }.toSet()
+                    val known = existing.map { it.startedAt / 1000 to it.number }.toHashSet()
+                    val phoneRecs = existing.filter { it.app == "Điện thoại" }
                     val emp = store.deviceEmployee()
-                    var added = 0
-                    while (c.moveToNext() && added < 500) {
+                    val toAdd = mutableListOf<CallRecord>()
+                    val toUpdate = mutableListOf<CallRecord>()
+                    while (c.moveToNext() && toAdd.size < 500) {
                         val number = c.getString(0) ?: ""; val name = c.getString(1) ?: ""
                         val date = c.getLong(2); val dur = c.getLong(3); val type = c.getInt(4)
                         if ((date / 1000 to number) in known) continue
-                        // Bỏ qua nếu đã có bản ghi âm cùng thời điểm gần đó
-                        if (existing.any { kotlin.math.abs(it.startedAt - date) < 120000 && it.app == "Điện thoại" }) continue
-                        store.addRecord(CallRecord(
+                        val match = phoneRecs.firstOrNull {
+                            kotlin.math.abs(it.startedAt - date) < 180000 }
+                        if (match != null) {
+                            var dirty = false
+                            if (match.number.isEmpty() && number.isNotEmpty()) { match.number = number; dirty = true }
+                            if (match.contact.isEmpty() && name.isNotEmpty()) { match.contact = name; dirty = true }
+                            if (match.durationSec == 0L && dur > 0) { match.durationSec = dur; dirty = true }
+                            if (dirty && toUpdate.none { it.id == match.id }) toUpdate.add(match)
+                            continue
+                        }
+                        toAdd.add(CallRecord(
                             employeeId = emp?.id ?: "", employeeName = emp?.name ?: "Chưa gán nhân viên",
                             app = "Điện thoại", contact = name, number = number,
                             direction = when (type) { 1 -> "Đến"; 2 -> "Đi"; 3 -> "Nhỡ"; else -> "Không rõ" },
                             startedAt = date, durationSec = dur, kind = "log", uploadState = "none"))
-                        added++
                     }
+                    if (toAdd.isNotEmpty()) store.addRecords(toAdd)
+                    if (toUpdate.isNotEmpty()) store.updateRecords(toUpdate)
                 }
             } catch (e: Throwable) { /* chưa cấp quyền nhật ký */ }
         }
@@ -306,37 +331,70 @@ class RecorderService : Service() {
 
 /** Nhận diện cuộc gọi VoIP qua thông báo (Zalo/Messenger/Telegram/Viber/WhatsApp/Tammi). */
 class CallNotificationListener : android.service.notification.NotificationListenerService() {
+    private var activeKey = ""
     private var activePkg = ""
+    private var lastStartMs = 0L
     override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification) {
-        val app = Apps.nameFor(sbn.packageName) ?: return
-        if (app == "Điện thoại") return
-        val n = sbn.notification
-        val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
-        val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
-        val blob = Fmt.noAccent("$title $text")
-        val isCall = n.category == Notification.CATEGORY_CALL ||
-            listOf("cuoc goi", "dang goi", "goi den", "goi video", "calling", "incoming call", "ongoing call")
-                .any { blob.contains(it) }
-        if (!isCall) return
-        val store = Store(this)
-        if (!store.getBool("autoRecordVoip", true)) return
-        activePkg = sbn.packageName
-        RecorderService.command(this, RecorderService.ACTION_START, app,
-            contact = title, direction = if (blob.contains("den") || blob.contains("incoming")) "Đến" else "Đi")
+        try {
+            val app = Apps.nameFor(sbn.packageName) ?: return
+            if (app == "Điện thoại") return
+            val n = sbn.notification
+            val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+            val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() ?: ""
+            val blob = Fmt.noAccent("$title $text")
+            // Bỏ qua thông báo nhỡ/kết thúc/tin nhắn, chỉ nhận cuộc gọi đang diễn ra/đang đổ chuông.
+            val ended = listOf("cuoc goi nho", "missed call", "da ket thuc", "call ended",
+                "cuoc goi da bi tu choi", "declined").any { blob.contains(it) }
+            if (ended) return
+            val isCall = n.category == Notification.CATEGORY_CALL ||
+                listOf("cuoc goi", "dang goi", "goi den", "goi video", "calling",
+                    "incoming call", "ongoing call", "dang trong cuoc goi").any { blob.contains(it) }
+            if (!isCall) return
+            val store = Store(this)
+            if (!store.getBool("autoRecordVoip", true)) return
+            val now = System.currentTimeMillis()
+            if (sbn.key == activeKey && now - lastStartMs < 10000) return // chống trùng
+            activeKey = sbn.key; activePkg = sbn.packageName; lastStartMs = now
+            // Tiêu đề thường là tên người gọi; nếu tiêu đề là tên app thì để trống.
+            val contact = if (Fmt.noAccent(title) == Fmt.noAccent(app)) "" else title
+            RecorderService.command(this, RecorderService.ACTION_START, app,
+                contact = contact,
+                direction = if (blob.contains("den") || blob.contains("incoming")) "Đến" else "Đi")
+        } catch (_: Throwable) {}
     }
     override fun onNotificationRemoved(sbn: android.service.notification.StatusBarNotification) {
-        if (sbn.packageName == activePkg && activePkg.isNotEmpty()) {
-            activePkg = ""
-            RecorderService.command(this, RecorderService.ACTION_STOP)
-        }
+        try {
+            // Chỉ dừng khi đúng thông báo cuộc gọi đã bắt đầu ghi bị gỡ,
+            // tránh tin nhắn/thông báo khác của cùng app làm dừng ghi giữa chừng.
+            if (sbn.key == activeKey && activeKey.isNotEmpty()) {
+                val app = Apps.nameFor(activePkg) ?: ""
+                activeKey = ""; activePkg = ""
+                RecorderService.command(this, RecorderService.ACTION_STOP, app)
+            }
+        } catch (_: Throwable) {}
     }
 }
-
 class BootReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         try {
             val store = Store(ctx)
-            if (store.getBool("monitorEnabled", true)) RecorderService.start(ctx)
+            if (store.getBool("monitorEnabled", true)) {
+                RecorderService.start(ctx)
+                // Android 14+ có thể chặn dịch vụ micro khởi động từ nền sau khi khởi động máy:
+                // nhắc mở app một lần để bật theo dõi, tránh tưởng đang ghi mà thực ra không.
+                try {
+                    RecorderService.ensureChannel(ctx)
+                    val open = PendingIntent.getActivity(ctx, 7,
+                        Intent(ctx, MainActivity::class.java),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    ctx.getSystemService(NotificationManager::class.java).notify(1003,
+                        Notification.Builder(ctx, RecorderService.CHANNEL)
+                            .setSmallIcon(android.R.drawable.sym_call_outgoing)
+                            .setContentTitle("QuangDev Call Manager")
+                            .setContentText("Bấm mở app một lần sau khi khởi động máy để bật theo dõi/ghi âm cuộc gọi")
+                            .setContentIntent(open).setAutoCancel(true).build())
+                } catch (_: Throwable) {}
+            }
             try { DriveUploadJob.schedule(ctx) } catch (_: Throwable) {}
             try { store.cleanupRetention() } catch (_: Throwable) {}
         } catch (_: Throwable) {}

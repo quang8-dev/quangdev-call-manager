@@ -87,10 +87,10 @@ class Mp3Recorder(
         private set
 
     fun start(): Boolean {
-        val bitrate = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+        val bitrate = store.mp3Bitrate()
         val prefSource = store.getStr("audioSource", AudioSources.AUTO)
         val best = store.getStr("bestAudioSource")
-        val sampleRates = listOf(44100, 16000, 48000, 22050)
+        val sampleRates = listOf(16000, 44100, 48000, 22050)
         var record: AudioRecord? = null
         var usedSource = ""
         var usedRate = 0
@@ -126,19 +126,24 @@ class Mp3Recorder(
         return true
     }
 
+    private val effects = mutableListOf<android.media.audiofx.AudioEffect>()
     private fun attachEffects(ar: AudioRecord) {
         try {
             if (AcousticEchoCanceler.isAvailable())
-                AcousticEchoCanceler.create(ar.audioSessionId)?.enabled = true
+                AcousticEchoCanceler.create(ar.audioSessionId)?.also { it.enabled = true; effects.add(it) }
         } catch (_: Throwable) {}
         try {
             if (NoiseSuppressor.isAvailable())
-                NoiseSuppressor.create(ar.audioSessionId)?.enabled = true
+                NoiseSuppressor.create(ar.audioSessionId)?.also { it.enabled = true; effects.add(it) }
         } catch (_: Throwable) {}
         try {
             if (AutomaticGainControl.isAvailable())
-                AutomaticGainControl.create(ar.audioSessionId)?.enabled = true
+                AutomaticGainControl.create(ar.audioSessionId)?.also { it.enabled = true; effects.add(it) }
         } catch (_: Throwable) {}
+    }
+    private fun releaseEffects() {
+        effects.forEach { try { it.release() } catch (_: Throwable) {} }
+        effects.clear()
     }
 
     private fun captureLoop(ar: AudioRecord, rate: Int, bitrate: Int) {
@@ -180,8 +185,8 @@ class Mp3Recorder(
                 val blockRms = sqrt(blockSum / n)
                 if (blockRms < 40) silentSamples += n
                 val targetGain = if (blockPeak > 200)
-                    min(8.0, 12000.0 / blockPeak) else gain
-                gain += (targetGain - gain) * 0.15
+                    min(6.0, 9000.0 / blockPeak) else gain
+                gain += (targetGain - gain) * 0.08
                 if (gain > 1.05 || gain < 0.95) {
                     for (i in 0 until n) {
                         val v = (pcm[i] * gain).toInt()
@@ -208,6 +213,7 @@ class Mp3Recorder(
             try { CrashLog.write(ctx, "Ghi âm MP3", e) } catch (_: Throwable) {}
         } finally {
             try { ar.stop() } catch (_: Throwable) {}
+            releaseEffects()
             try { ar.release() } catch (_: Throwable) {}
             try { encoder?.close() } catch (_: Throwable) {}
             try { out?.flush(); out?.close() } catch (_: Throwable) {}
@@ -241,7 +247,7 @@ class Mp3Recorder(
         }
 
         /** Kiểm tra nhanh một nguồn: ghi ~0,8 giây, trả RMS dB (cao hơn = nghe rõ hơn), -999 nếu lỗi. */
-        fun probeSource(ctx: Context, sourceKey: String, rate: Int = 44100): Double {
+        fun probeSource(ctx: Context, sourceKey: String, rate: Int = 16000): Double {
             var ar: AudioRecord? = null
             return try {
                 val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO,
@@ -302,7 +308,9 @@ object Mp3Convert {
             val info = android.media.MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var idleRounds = 0
             while (!outputDone) {
+                if (++idleRounds > 3000) throw IllegalStateException("Giải mã âm thanh bị treo")
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10000)
                     if (inIdx >= 0) {
@@ -320,14 +328,17 @@ object Mp3Convert {
                 }
                 val outIdx = codec.dequeueOutputBuffer(info, 10000)
                 if (outIdx >= 0) {
+                    idleRounds = 0
                     val buf = codec.getOutputBuffer(outIdx)!!
                     if (info.size > 0) {
                         buf.position(info.offset); buf.limit(info.offset + info.size)
                         val shorts = ShortArray(info.size / 2)
                         buf.asShortBuffer().get(shorts)
                         val mono = if (channels >= 2) {
-                            ShortArray(shorts.size / 2) { i ->
-                                ((shorts[i * 2].toInt() + shorts[i * 2 + 1].toInt()) / 2).toShort()
+                            ShortArray(shorts.size / channels) { i ->
+                                var sum = 0
+                                for (ch in 0 until channels) sum += shorts[i * channels + ch].toInt()
+                                (sum / channels).toShort()
                             }
                         } else shorts
                         var off = 0
@@ -349,6 +360,8 @@ object Mp3Convert {
             return output.exists() && output.length() > 1000
         } catch (e: Throwable) {
             try { CrashLog.write(ctx, "Chuyển MP3 ${input.name}", e) } catch (_: Throwable) {}
+            try { out?.close() } catch (_: Throwable) {}; out = null
+            try { if (output.exists()) output.delete() } catch (_: Throwable) {}
             return false
         } finally {
             try { codec?.stop() } catch (_: Throwable) {}

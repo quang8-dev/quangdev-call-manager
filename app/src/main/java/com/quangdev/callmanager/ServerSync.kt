@@ -20,6 +20,7 @@ import javax.crypto.spec.SecretKeySpec
  * (khoá do quản trị đặt, lưu mã hoá trên máy; máy chủ không giải mã được).
  */
 object ServerSync {
+    const val APP_VERSION = "0.6"
     private fun base(store: Store) = store.getStr("serverUrl").trim().trimEnd('/')
 
     fun isConnected(store: Store) =
@@ -40,7 +41,7 @@ object ServerSync {
             put("pairCode", pairCode.trim().uppercase())
             put("deviceName", Build.MODEL ?: "Android")
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
-            put("appVersion", "0.5")
+            put("appVersion", APP_VERSION)
         }
         val json = postJson(store, "/api/v1/enroll", body, auth = false)
         val token = json.optString("token")
@@ -59,12 +60,15 @@ object ServerSync {
             free = stat.availableBytes; total = stat.totalBytes
         } catch (_: Throwable) {}
         val body = JSONObject().apply {
-            put("appVersion", "0.5")
+            put("appVersion", APP_VERSION)
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}")
             put("deviceName", Build.MODEL ?: "Android")
             put("storageFreeBytes", free)
             put("storageTotalBytes", total)
-            put("batteryPercent", -1)
+            put("batteryPercent", try {
+                val bm = ctx.getSystemService(android.os.BatteryManager::class.java)
+                bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            } catch (_: Throwable) { -1 })
         }
         postJson(store, "/api/v1/heartbeat", body, auth = true)
         store.setStr("serverLastHeartbeat", System.currentTimeMillis().toString())
@@ -74,22 +78,25 @@ object ServerSync {
     /** Tải mọi bản ghi MP3 chưa lên máy chủ. Trả (thành công, thất bại). */
     fun uploadPending(ctx: Context, store: Store): Pair<Int, Int> {
         if (!isConnected(store)) return 0 to 0
+        // Tôn trọng cài đặt chỉ tải khi Wi-Fi để khỏi tốn dữ liệu di động của nhân viên.
+        if (store.getBool("autoUploadWifi", true) && !Drive.isWifi(ctx)) return 0 to 0
         var ok = 0; var fail = 0
         val encrypt = store.getBool("encryptBeforeUpload", false)
+        val done = mutableListOf<CallRecord>()
         for (r in store.activeRecords().filter {
-            it.serverUploadedAt == 0L && it.kind != "log" && it.filePath.isNotEmpty()
-        }) {
+            it.serverUploadedAt == 0L && it.kind != "log" && it.filePath.isNotEmpty() && !it.localDeleted
+        }.sortedBy { it.startedAt }.take(50)) {
             try {
                 Drive.ensureMp3(ctx, store, r)
                 uploadRecord(store, r, encrypt)
                 r.serverUploadedAt = System.currentTimeMillis()
-                store.updateRecord(r)
-                ok++
+                done.add(r); ok++
             } catch (e: Exception) {
                 fail++
                 try { CrashLog.write(ctx, "Tải máy chủ ${r.id}", e) } catch (_: Throwable) {}
             }
         }
+        if (done.isNotEmpty()) store.updateRecords(done)
         return ok to fail
     }
 
@@ -110,9 +117,17 @@ object ServerSync {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
             val encFile = File(mp3.parentFile, mp3.name + ".enc")
+            // Mã hoá theo dòng chảy, không nạp cả file vào RAM.
             encFile.outputStream().use { out ->
                 out.write(iv)
-                out.write(cipher.doFinal(mp3.readBytes()))
+                mp3.inputStream().use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf); if (n <= 0) break
+                        cipher.update(buf, 0, n)?.let { out.write(it) }
+                    }
+                    out.write(cipher.doFinal())
+                }
             }
             uploadFile = encFile
             encrypted = true
@@ -127,6 +142,7 @@ object ServerSync {
             put("encrypted", encrypted)
             if (encrypted) put("encAlg", "AES-GCM")
         }
+        try {
         val boundary = "----QuangDev" + UUID.randomUUID().toString().replace("-", "")
         val conn = URL("${base(store)}/api/v1/records").openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
@@ -134,6 +150,7 @@ object ServerSync {
             "Bearer " + Crypto.decrypt(store.getStr("serverTokenEnc")))
         conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
         conn.connectTimeout = 30000; conn.readTimeout = 300000
+        conn.setChunkedStreamingMode(64 * 1024) // tránh nạp cả file vào RAM khi gửi
         conn.doOutput = true
         conn.outputStream.use { out ->
             out.write(("--$boundary\r\nContent-Disposition: form-data; name=\"metadata\"\r\n" +
@@ -149,7 +166,9 @@ object ServerSync {
         if (conn.responseCode !in 200..299 || !json.optBoolean("ok"))
             throw IllegalStateException("Máy chủ lỗi ${conn.responseCode}: " +
                 json.optString("error", resp.take(200)))
-        if (encrypted) try { uploadFile.delete() } catch (_: Throwable) {}
+        } finally {
+            if (encrypted) try { uploadFile.delete() } catch (_: Throwable) {}
+        }
     }
 
     fun generateEncryptionKey(store: Store): String {

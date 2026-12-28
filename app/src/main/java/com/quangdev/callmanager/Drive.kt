@@ -93,9 +93,9 @@ object Drive {
         if (token.isEmpty()) throw IllegalStateException("Chưa kết nối Google Drive hoặc phiên đã hết hạn")
         val file = File(r.filePath)
         if (!file.exists()) throw IllegalStateException("File trên máy không còn")
-        val root = ensureFolder(token, "QuangDev Call Manager", null)
-        val empFolder = ensureFolder(token, r.employeeName.ifEmpty { "Chưa gán nhân viên" }, root)
-        val monthFolder = ensureFolder(token, Fmt.month(r.startedAt), empFolder)
+        val root = ensureFolder(store, token, "QuangDev Call Manager", null)
+        val empFolder = ensureFolder(store, token, r.employeeName.ifEmpty { "Chưa gán nhân viên" }, root)
+        val monthFolder = ensureFolder(store, token, Fmt.month(r.startedAt), empFolder)
         val desc = "QuangDev Call Manager · ${r.app} · ${r.contact} ${r.number} · ${Fmt.dateTime(r.startedAt)}"
         // Video: mặc định chỉ tải MP3 tiếng lên Drive; MP4 hình giữ trên điện thoại,
         // chỉ tải khi quản trị bật riêng trong cài đặt.
@@ -104,26 +104,31 @@ object Drive {
             var mp3Id = ""
             if (mp3 != null && mp3.exists()) {
                 mp3Id = uploadFile(token, mp3, mp3.name, "audio/mpeg",
-                    "$desc · tiếng MP3 của cuộc gọi video", monthFolder)
+                    "$desc · tiếng MP3 của cuộc gọi video", monthFolder, r.id + "-mp3")
             }
             if (store.getBool("uploadVideoMp4", false)) {
-                val mp4Id = uploadFile(token, file, Fmt.driveFileName(r), "video/mp4", desc, monthFolder)
+                val mp4Id = uploadFile(token, file, Fmt.driveFileName(r), "video/mp4", desc, monthFolder, r.id + "-mp4")
                 return if (mp3Id.isNotEmpty()) mp3Id else mp4Id
             }
             if (mp3Id.isNotEmpty()) return mp3Id
             throw IllegalStateException("Chưa có file MP3 tiếng của video để tải Drive")
         }
-        return uploadFile(token, file, Fmt.driveFileName(r), "audio/mpeg", desc, monthFolder)
+        return uploadFile(token, file, Fmt.driveFileName(r), "audio/mpeg", desc, monthFolder, r.id)
     }
 
     private fun uploadFile(token: String, file: File, name: String, mime: String,
-                           description: String, folderId: String): String {
+                           description: String, folderId: String, recordKey: String = ""): String {
+        // Chống trùng: nếu lần tải trước đã lên Drive nhưng app chưa kịp ghi nhận
+        // (mất mạng/tắt máy), tìm lại file theo mã bản ghi thay vì tải bản thứ hai.
+        if (recordKey.isNotEmpty()) findByRecordKey(token, recordKey)?.let { return it }
         val meta = JSONObject().apply {
             put("name", name); put("parents", org.json.JSONArray().put(folderId))
             put("description", description)
+            if (recordKey.isNotEmpty())
+                put("appProperties", JSONObject().put("quangdevRecordId", recordKey))
         }
-        val conn = URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
-            .openConnection() as HttpURLConnection
+        val conn = (URL("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable")
+            .openConnection() as HttpURLConnection).timeouts()
         conn.requestMethod = "POST"
         conn.setRequestProperty("Authorization", "Bearer $token")
         conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -135,7 +140,7 @@ object Drive {
             throw IllegalStateException("Drive từ chối tạo phiên tải (${conn.responseCode}): ${readErr(conn)}")
         val session = conn.getHeaderField("Location")
             ?: throw IllegalStateException("Drive không trả địa chỉ phiên tải")
-        val up = URL(session).openConnection() as HttpURLConnection
+        val up = (URL(session).openConnection() as HttpURLConnection).timeouts(30000, 300000)
         up.requestMethod = "PUT"
         up.setRequestProperty("Content-Type", mime)
         up.setFixedLengthStreamingMode(file.length())
@@ -148,21 +153,40 @@ object Drive {
         return id
     }
 
-    private fun ensureFolder(token: String, name: String, parent: String?): String {
+    private fun findByRecordKey(token: String, recordKey: String): String? {
+        return try {
+            val q = "appProperties has { key='quangdevRecordId' and value='$recordKey' } and trashed = false"
+            val url = "https://www.googleapis.com/drive/v3/files?q=${enc(q)}&fields=files(id)&spaces=drive"
+            val conn = (URL(url).openConnection() as HttpURLConnection).timeouts()
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            if (conn.responseCode in 200..299) {
+                val files = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("files")
+                if (files != null && files.length() > 0) files.getJSONObject(0).getString("id") else null
+            } else null
+        } catch (_: Exception) { null }
+    }
+
+    private fun ensureFolder(store: Store, token: String, name: String, parent: String?): String {
+        // Cache mã thư mục để khỏi gọi API liệt kê 3 lần cho mỗi file tải lên.
+        val cacheKey = "driveFolder:" + (parent ?: "root") + ":" + name
+        store.getStr(cacheKey).takeIf { it.isNotEmpty() }?.let { return it }
         val q = "name = '${name.replace("'", "\\'")}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false" +
             if (parent != null) " and '$parent' in parents" else ""
         val listUrl = "https://www.googleapis.com/drive/v3/files?q=${enc(q)}&fields=files(id,name)&spaces=drive"
-        val conn = URL(listUrl).openConnection() as HttpURLConnection
+        val conn = (URL(listUrl).openConnection() as HttpURLConnection).timeouts()
         conn.setRequestProperty("Authorization", "Bearer $token")
         if (conn.responseCode in 200..299) {
             val files = JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("files")
-            if (files != null && files.length() > 0) return files.getJSONObject(0).getString("id")
+            if (files != null && files.length() > 0) {
+                val id = files.getJSONObject(0).getString("id")
+                store.setStr(cacheKey, id); return id
+            }
         }
         val meta = JSONObject().apply {
             put("name", name); put("mimeType", "application/vnd.google-apps.folder")
             if (parent != null) put("parents", org.json.JSONArray().put(parent))
         }
-        val create = URL("https://www.googleapis.com/drive/v3/files").openConnection() as HttpURLConnection
+        val create = (URL("https://www.googleapis.com/drive/v3/files").openConnection() as HttpURLConnection).timeouts()
         create.requestMethod = "POST"
         create.setRequestProperty("Authorization", "Bearer $token")
         create.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
@@ -170,7 +194,8 @@ object Drive {
         create.outputStream.use { it.write(meta.toString().toByteArray(Charsets.UTF_8)) }
         if (create.responseCode !in 200..299)
             throw IllegalStateException("Không tạo được thư mục Drive '$name' (${create.responseCode})")
-        return JSONObject(create.inputStream.bufferedReader().readText()).getString("id")
+        val newId = JSONObject(create.inputStream.bufferedReader().readText()).getString("id")
+        store.setStr(cacheKey, newId); return newId
     }
 
     fun isWifi(ctx: Context): Boolean {
@@ -181,13 +206,18 @@ object Drive {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
-    /** Tải mọi bản ghi đang chờ/lỗi. Trả (thành công, thất bại). */
+    /** Tải mọi bản ghi đang chờ/lỗi (tối đa 50 bản/lượt, ghi kết quả theo lô).
+     *  Bản kẹt ở trạng thái uploading do tắt máy giữa chừng được tải lại. Trả (thành công, thất bại). */
     fun uploadPending(ctx: Context): Pair<Int, Int> {
         val store = Store(ctx)
         if (!store.getBool("driveConnected", false)) return 0 to 0
         var ok = 0; var fail = 0
-        for (r in store.records().filter { it.uploadState in listOf("pending", "error") && it.filePath.isNotEmpty() }) {
-            r.uploadState = "uploading"; store.updateRecord(r)
+        val queue = store.activeRecords().filter {
+            it.uploadState in listOf("pending", "error", "uploading") &&
+                it.filePath.isNotEmpty() && !it.localDeleted
+        }.sortedBy { it.startedAt }.take(50)
+        val done = mutableListOf<CallRecord>()
+        for (r in queue) {
             try {
                 ensureMp3(ctx, store, r)
                 r.driveFileId = upload(store, r)
@@ -196,15 +226,16 @@ object Drive {
             } catch (e: Exception) {
                 r.uploadState = "error"; r.uploadError = e.message ?: "Lỗi không rõ"; fail++
             }
-            store.updateRecord(r)
+            done.add(r)
         }
+        if (done.isNotEmpty()) store.updateRecords(done)
         store.cleanupRetention()
         return ok to fail
     }
 
     /** Bảo đảm bản ghi có MP3 thật trước khi tải: chuyển file cũ/video sang MP3. */
     fun ensureMp3(ctx: Context, store: Store, r: CallRecord) {
-        val br = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+        val br = store.mp3Bitrate()
         val src = File(r.filePath)
         if (!src.exists()) return
         if (r.kind == "video") {
@@ -224,7 +255,7 @@ object Drive {
     }
 
     private fun postForm(url: String, body: String): String {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        val conn = (URL(url).openConnection() as HttpURLConnection).timeouts()
         conn.requestMethod = "POST"
         conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
         conn.doOutput = true
@@ -235,28 +266,40 @@ object Drive {
     private fun readErr(conn: HttpURLConnection): String =
         try { conn.errorStream?.bufferedReader()?.readText()?.take(300) ?: "" } catch (_: Exception) { "" }
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+    private fun HttpURLConnection.timeouts(connectMs: Int = 20000, readMs: Int = 60000) =
+        apply { connectTimeout = connectMs; readTimeout = readMs }
 }
 
-/** Việc nền: chỉ chạy khi có mạng không giới hạn (Wi-Fi), tải Drive + dọn bản cũ. */
+/** Việc nền: chỉ chạy khi có mạng không giới hạn (Wi-Fi), tải Drive + dọn bản cũ.
+ *  Lên lịch một lần có backoff khi có bản ghi mới; không đặt lại lịch định kỳ
+ *  mỗi lần gọi schedule() (tránh đẩy lùi giờ chạy mãi). */
 class DriveUploadJob : JobService() {
+    @Volatile private var worker: Thread? = null
     override fun onStartJob(params: JobParameters): Boolean {
-        Thread {
-            try { Drive.uploadPending(this) } catch (_: Exception) {}
-            jobFinished(params, false)
-        }.start()
+        worker = Thread {
+            var fail = 0
+            try { fail = Drive.uploadPending(this).second } catch (_: Exception) { fail = 1 }
+            // Còn lỗi (mất mạng/Drive bận) thì xin hệ thống chạy lại với backoff.
+            jobFinished(params, fail > 0)
+        }.apply { start() }
         return true
     }
-    override fun onStopJob(params: JobParameters) = true
+    override fun onStopJob(params: JobParameters): Boolean {
+        worker?.interrupt(); worker = null
+        return true
+    }
 
     companion object {
         fun schedule(ctx: Context) {
             val store = Store(ctx)
             if (!store.getBool("autoUploadWifi", true)) return
             val js = ctx.getSystemService(JobScheduler::class.java)
+            if (js.getPendingJob(2001) != null) return
             val job = JobInfo.Builder(2001, ComponentName(ctx, DriveUploadJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
                 .setPersisted(true)
-                .setPeriodic(60 * 60 * 1000L)
+                .setBackoffCriteria(15 * 60 * 1000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                .setMinimumLatency(30 * 1000L)
                 .build()
             js.schedule(job)
         }

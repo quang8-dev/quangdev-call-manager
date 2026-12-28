@@ -1,4 +1,4 @@
-// QuangDev Call Server v0.5 — máy chủ quản lý tập trung cho QuangDev Call Manager.
+// QuangDev Call Server v0.6 — máy chủ quản lý tập trung cho QuangDev Call Manager.
 // Chỉ dùng thư viện chuẩn Go: một file chạy Windows + Linux/VPS, không cần cài thêm.
 // Dữ liệu: JSON (data/db.json) + file MP3 theo nhân viên/tháng (data/files/...).
 // Không có mật khẩu/credential nào trong mã nguồn: quản trị đặt mật khẩu lần đầu chạy.
@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 // ---------- Dữ liệu ----------
 type Admin struct {
@@ -97,12 +97,13 @@ type DB struct {
 }
 
 type Server struct {
-	mu        sync.Mutex
-	db        *DB
-	dataDir   string
-	maxUpload int64
-	sessions  map[string]*session
-	loginFail map[string]*failInfo
+	mu         sync.Mutex
+	db         *DB
+	dataDir    string
+	maxUpload  int64
+	sessions   map[string]*session
+	loginFail  map[string]*failInfo
+	enrollFail map[string]*failInfo
 }
 type session struct {
 	expires time.Time
@@ -190,7 +191,7 @@ func isMP3(head []byte) bool {
 
 func (s *Server) dbPath() string { return filepath.Join(s.dataDir, "db.json") }
 func (s *Server) load() error {
-	if err := os.MkdirAll(filepath.Join(s.dataDir, "files"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(s.dataDir, "files"), 0o700); err != nil {
 		return err
 	}
 	b, err := os.ReadFile(s.dbPath())
@@ -219,12 +220,24 @@ func (s *Server) load() error {
 
 // saveLocked: gọi khi đang giữ s.mu (hoặc lúc khởi động). Ghi nguyên tử qua file tạm.
 func (s *Server) saveLocked() error {
-	b, err := json.MarshalIndent(s.db, "", " ")
+	b, err := json.Marshal(s.db)
 	if err != nil {
 		return err
 	}
 	tmp := s.dbPath() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, s.dbPath())
@@ -236,10 +249,12 @@ func (s *Server) auditLocked(actor, action, detail, ip string) {
 	}
 }
 func clientIP(r *http.Request) string {
-	// Chỉ tin X-Forwarded-For khi chạy sau reverse proxy tin cậy do quản trị tự dựng;
-	// vẫn ghi kèm để đối chiếu, không dùng cho quyết định bảo mật ngoài giới hạn đăng nhập.
-	if x := r.Header.Get("X-Forwarded-For"); x != "" {
-		return strings.TrimSpace(strings.Split(x, ",")[0])
+	// Mặc định KHÔNG tin X-Forwarded-For (kẻ tấn công tự đặt được để né khoá
+	// đăng nhập). Chỉ tin khi quản trị đặt TRUST_PROXY=1 sau reverse proxy tin cậy.
+	if os.Getenv("TRUST_PROXY") == "1" {
+		if x := r.Header.Get("X-Forwarded-For"); x != "" {
+			return strings.TrimSpace(strings.Split(x, ",")[0])
+		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -270,7 +285,8 @@ func (s *Server) deviceFromRequest(r *http.Request) *Device {
 			if d.Revoked {
 				return nil
 			}
-			return d
+			cp := *d // bản copy: tránh race với heartbeat/revoke ghi đồng thời
+			return &cp
 		}
 	}
 	return nil
@@ -278,9 +294,13 @@ func (s *Server) deviceFromRequest(r *http.Request) *Device {
 func (s *Server) touchDevice(d *Device, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d.LastSeenAt = nowMs()
-	d.LastIP = clientIP(r)
-	_ = s.saveLocked()
+	for _, real := range s.db.Devices {
+		if real.ID == d.ID && !real.Revoked {
+			real.LastSeenAt = nowMs()
+			real.LastIP = clientIP(r)
+		}
+	}
+	// Không ghi lại toàn bộ DB cho mỗi lần chạm: LastSeenAt lưu kèm lần ghi kế tiếp.
 }
 
 // ---------- API cho app Android ----------
@@ -312,6 +332,14 @@ func (s *Server) apiEnroll(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, 400, "JSON không hợp lệ")
 		return
 	}
+	ip := clientIP(r)
+	s.mu.Lock()
+	if fi := s.enrollFail[ip]; fi != nil && time.Now().Before(fi.lockedTil) {
+		s.mu.Unlock()
+		apiErr(w, 429, "Thử mã kết nối sai quá nhiều lần. Thử lại sau ít phút.")
+		return
+	}
+	s.mu.Unlock()
 	code := normalizePairCode(req.PairCode)
 	if len(code) < 8 {
 		apiErr(w, 400, "Thiếu mã kết nối")
@@ -328,11 +356,22 @@ func (s *Server) apiEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if dev == nil || dev.Revoked || dev.PairExpiresAt < nowMs() {
-		s.auditLocked("api", "enroll_fail", "Mã kết nối sai/hết hạn/đã dùng", clientIP(r))
-		_ = s.saveLocked()
+		// Giới hạn dò mã theo IP; không ghi DB cho từng lần sai (tránh DoS đĩa).
+		if s.enrollFail == nil {
+			s.enrollFail = map[string]*failInfo{}
+		}
+		if s.enrollFail[ip] == nil {
+			s.enrollFail[ip] = &failInfo{}
+		}
+		s.enrollFail[ip].count++
+		if s.enrollFail[ip].count >= 10 {
+			s.enrollFail[ip].lockedTil = time.Now().Add(15 * time.Minute)
+			s.enrollFail[ip].count = 0
+		}
 		apiErr(w, 401, "Mã kết nối sai, đã dùng hoặc đã hết hạn. Nhờ quản trị tạo mã mới.")
 		return
 	}
+	delete(s.enrollFail, ip)
 	token := randHex(32)
 	dev.TokenHash = hashToken(token)
 	dev.PairHash = "" // mã dùng một lần
@@ -383,24 +422,27 @@ func (s *Server) apiHeartbeat(w http.ResponseWriter, r *http.Request) {
 	var req heartbeatReq
 	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
 	s.mu.Lock()
-	dev.LastSeenAt = nowMs()
-	dev.LastIP = clientIP(r)
-	if req.AppVersion != "" {
-		dev.AppVersion = req.AppVersion
+	for _, real := range s.db.Devices {
+		if real.ID == dev.ID && !real.Revoked {
+			real.LastSeenAt = nowMs()
+			real.LastIP = clientIP(r)
+			if req.AppVersion != "" {
+				real.AppVersion = req.AppVersion
+			}
+			if req.Model != "" {
+				real.Model = req.Model
+			}
+			if req.DeviceName != "" {
+				real.DeviceName = req.DeviceName
+			}
+			if req.StorageTotal > 0 {
+				real.StorageFree, real.StorageTotal = req.StorageFree, req.StorageTotal
+			}
+			if req.Battery > 0 {
+				real.Battery = req.Battery
+			}
+		}
 	}
-	if req.Model != "" {
-		dev.Model = req.Model
-	}
-	if req.DeviceName != "" {
-		dev.DeviceName = req.DeviceName
-	}
-	if req.StorageTotal > 0 {
-		dev.StorageFree, dev.StorageTotal = req.StorageFree, req.StorageTotal
-	}
-	if req.Battery > 0 {
-		dev.Battery = req.Battery
-	}
-	_ = s.saveLocked()
 	s.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"ok": true, "serverTime": nowMs(), "deviceId": dev.ID, "revoked": false})
 }
@@ -450,8 +492,18 @@ func (s *Server) apiUploadRecord(w http.ResponseWriter, r *http.Request) {
 		apiErr(w, 413, "File quá lớn hoặc form không hợp lệ (giới hạn "+strconv.FormatInt(s.maxUpload>>20, 10)+" MB)")
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			r.MultipartForm.RemoveAll() // xoá file tạm multipart, tránh đầy đĩa
+		}
+	}()
+	metaRaw := r.FormValue("metadata")
+	if len(metaRaw) > 256<<10 {
+		apiErr(w, 413, "metadata quá lớn")
+		return
+	}
 	var meta recordMeta
-	if err := json.Unmarshal([]byte(r.FormValue("metadata")), &meta); err != nil {
+	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil {
 		apiErr(w, 400, "Thiếu/sai trường metadata (JSON)")
 		return
 	}
@@ -465,8 +517,27 @@ func (s *Server) apiUploadRecord(w http.ResponseWriter, r *http.Request) {
 	if meta.Kind == "" {
 		meta.Kind = "audio"
 	}
-	if meta.StartedAt <= 0 {
+	if meta.Kind != "audio" && meta.Kind != "log" {
+		apiErr(w, 400, "metadata.kind chỉ nhận audio hoặc log")
+		return
+	}
+	if len(meta.ClientRecordID) > 128 || len(meta.Contact) > 200 || len(meta.Number) > 64 ||
+		len(meta.Transcript) > 200000 || len(meta.Summary) > 20000 || len(meta.Note) > 5000 {
+		apiErr(w, 413, "Trường metadata vượt giới hạn độ dài")
+		return
+	}
+	if meta.DurationSec < 0 {
+		meta.DurationSec = 0
+	}
+	if meta.DurationSec > 86400 {
+		meta.DurationSec = 86400
+	}
+	if meta.StartedAt <= 0 || meta.StartedAt > nowMs()+86400000 || meta.StartedAt < nowMs()-10*365*86400000 {
 		meta.StartedAt = nowMs()
+	}
+	if meta.Encrypted && meta.EncAlg != "" && meta.EncAlg != "AES-GCM" {
+		apiErr(w, 400, "encAlg không hỗ trợ")
+		return
 	}
 	// Chống trùng: cùng máy + clientRecordId đã có -> trả bản cũ.
 	s.mu.Lock()
@@ -513,11 +584,11 @@ func (s *Server) apiUploadRecord(w http.ResponseWriter, r *http.Request) {
 		}
 		rel := filepath.Join(safeName(dev.EmployeeCode, "nhan-vien"), month, rec.ID+ext)
 		abs := filepath.Join(s.dataDir, "files", rel)
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 			apiErr(w, 500, "Không tạo được thư mục lưu")
 			return
 		}
-		out, err := os.Create(abs + ".part")
+		out, err := os.OpenFile(abs+".part", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			apiErr(w, 500, "Không ghi được file")
 			return
@@ -545,12 +616,45 @@ func (s *Server) apiUploadRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	// Kiểm tra lại dưới khoá: chống trùng khi hai request đồng thời và
+	// máy bị thu hồi trong lúc đang tải file.
+	revoked := true
+	for _, real := range s.db.Devices {
+		if real.ID == dev.ID && !real.Revoked {
+			revoked = false
+			real.LastSeenAt = nowMs()
+		}
+	}
+	dup := false
+	for _, existing := range s.db.Records {
+		if existing.DeviceID == dev.ID && existing.ClientRecordID == meta.ClientRecordID {
+			dup = true
+			break
+		}
+	}
+	if revoked || dup {
+		s.mu.Unlock()
+		if rec.FileRel != "" {
+			os.Remove(filepath.Join(s.dataDir, "files", filepath.FromSlash(rec.FileRel)))
+		}
+		if dup {
+			writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true})
+		} else {
+			apiErr(w, 401, "Máy đã bị thu hồi")
+		}
+		return
+	}
 	s.db.Records = append(s.db.Records, rec)
-	dev.LastSeenAt = nowMs()
-	s.auditLocked(dev.EmployeeCode, "upload", fmt.Sprintf("%s · %s · %d giây · %d byte%s", rec.App, rec.Contact, rec.DurationSec, rec.FileSize, map[bool]string{true: " · mã hoá", false: ""}[rec.Encrypted]), clientIP(r))
+	s.auditLocked(dev.EmployeeCode, "upload", fmt.Sprintf("%s · %d giây · %d byte%s", rec.App, rec.DurationSec, rec.FileSize, map[bool]string{true: " · mã hoá", false: ""}[rec.Encrypted]), clientIP(r))
 	err = s.saveLocked()
+	if err != nil {
+		s.db.Records = s.db.Records[:len(s.db.Records)-1] // rollback RAM
+	}
 	s.mu.Unlock()
 	if err != nil {
+		if rec.FileRel != "" {
+			os.Remove(filepath.Join(s.dataDir, "files", filepath.FromSlash(rec.FileRel)))
+		}
 		apiErr(w, 500, "Lỗi lưu dữ liệu máy chủ")
 		return
 	}
@@ -582,6 +686,9 @@ func (s *Server) apiSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].UploadedAt < items[j].UploadedAt })
+	if len(items) > 1000 {
+		items = items[len(items)-1000:]
+	}
 	writeJSON(w, 200, map[string]any{"ok": true, "serverTime": nowMs(), "records": items})
 }
 
@@ -592,10 +699,10 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	out, err := os.Create(dst)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -609,11 +716,17 @@ func copyFile(src, dst string) error {
 
 // backupTo sao chép db.json + files/ sang thư mục đích (đường dẫn thường hoặc UNC \\may\chia-se).
 func (s *Server) backupTo(destRoot string) (string, int, error) {
-	stamp := time.Now().Format("20060102-150405")
+	absData, _ := filepath.Abs(s.dataDir)
+	absDest, _ := filepath.Abs(destRoot)
+	if absDest == absData || strings.HasPrefix(absDest, absData+string(os.PathSeparator)) {
+		return "", 0, fmt.Errorf("thư mục sao lưu không được nằm trong thư mục dữ liệu")
+	}
+	stamp := time.Now().Format("20060102-150405") + "-" + randHex(3)
 	dest := filepath.Join(destRoot, "quangdev-call-backup-"+stamp)
 	count := 0
 	err := filepath.Walk(s.dataDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || strings.HasSuffix(path, ".part") || strings.HasSuffix(path, ".tmp") {
+		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
+			strings.HasSuffix(path, ".part") || strings.HasSuffix(path, ".tmp") {
 			return err
 		}
 		rel, _ := filepath.Rel(s.dataDir, path)
@@ -632,7 +745,8 @@ func (s *Server) exportZip(w http.ResponseWriter, r *http.Request) {
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 	_ = filepath.Walk(s.dataDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || strings.HasSuffix(path, ".part") || strings.HasSuffix(path, ".tmp") {
+		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
+			strings.HasSuffix(path, ".part") || strings.HasSuffix(path, ".tmp") {
 			return nil
 		}
 		rel, _ := filepath.Rel(s.dataDir, path)
@@ -655,7 +769,11 @@ func main() {
 	data := flag.String("data", "data", "Thư mục dữ liệu (db.json + files/)")
 	maxMB := flag.Int64("max-upload-mb", 200, "Giới hạn dung lượng một file tải lên (MB)")
 	flag.Parse()
-	s := &Server{dataDir: *data, maxUpload: *maxMB << 20, sessions: map[string]*session{}, loginFail: map[string]*failInfo{}}
+	if *maxMB < 1 || *maxMB > 2048 {
+		log.Fatal("-max-upload-mb phải trong khoảng 1..2048")
+	}
+	s := &Server{dataDir: *data, maxUpload: *maxMB << 20, sessions: map[string]*session{},
+		loginFail: map[string]*failInfo{}, enrollFail: map[string]*failInfo{}}
 	if err := s.load(); err != nil {
 		log.Fatal(err)
 	}
@@ -667,7 +785,9 @@ func main() {
 	mux.HandleFunc("/api/v1/records", s.apiUploadRecord)
 	mux.HandleFunc("/api/v1/sync", s.apiSync)
 	s.registerWeb(mux)
-	srv := &http.Server{Addr: *addr, Handler: securityHeaders(mux), ReadHeaderTimeout: 15 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: securityHeaders(mux),
+		ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
+		MaxHeaderBytes: 64 << 10}
 	log.Printf("QuangDev Call Server v%s nghe tại http://%s (dữ liệu: %s)", version, *addr, *data)
 	if strings.HasPrefix(*addr, "127.0.0.1") || strings.HasPrefix(*addr, "localhost") {
 		log.Printf("Đang chỉ nghe localhost. Muốn máy nhân viên kết nối qua LAN/VPS: xem README (mục Triển khai + HTTPS).")
@@ -680,6 +800,8 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; media-src 'self'")
 		next.ServeHTTP(w, r)
 	})
 }

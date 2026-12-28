@@ -1,6 +1,6 @@
 # QuangDev Call Manager
 
-Ứng dụng Android nội bộ quản lý cuộc gọi nhân viên — v0.1.
+Ứng dụng Android nội bộ quản lý cuộc gọi nhân viên — v0.6.
 
 ## Tính năng
 
@@ -37,3 +37,18 @@ App không nhúng credential/PIN/key nào; mọi bí mật do người dùng nh�
 
 APK ký debug dùng nội bộ; trước khi phát hành rộng cần keystore chính thức riêng.
 Package `com.quangdev.callmanager`, minSdk 26, targetSdk 34.
+
+## v0.6 — Kiểm tra & tối ưu toàn diện (2026-12-28)
+
+- Pin/hiệu năng: cache bản ghi trong bộ nhớ (không parse JSON toàn bộ mỗi lần),
+  việc nền khi mở app có giãn cách, ghi âm thoại 16 kHz, tắt ReplayGain của LAME,
+  ghi hình video 720p/24fps/1,8 Mbps, heartbeat/tải máy chủ chỉ khi Wi-Fi.
+- Dung lượng: MP3 thêm mức 32 kbps tiết kiệm, dọn cả MP4+MP3 quá hạn giữ,
+  thùng rác tự xoá hẳn sau 30 ngày, xoá file mã hoá tạm mồ côi.
+- Tin cậy ghi âm: chỉ dừng khi đúng thông báo cuộc gọi bị gỡ, chống trùng thông báo,
+  bổ sung số/tên từ nhật ký hệ thống, sửa rò rỉ TelephonyCallback, nhắc mở app sau khởi động máy.
+- Drive/máy chủ: timeout mạng, chống tải trùng theo mã bản ghi, cache thư mục Drive,
+  hàng đợi backoff, mã hoá theo dòng chảy, gửi file theo chunk.
+- Bảo mật: PIN PBKDF2 120k + khoá tạm khi nhập sai, phiên quản trị hết hạn tự dọn,
+  máy chủ bắt POST+CSRF, giới hạn dò mã kết nối, không tin X-Forwarded-For mặc định,
+  quyền file dữ liệu 0600/0700.

@@ -7,6 +7,8 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -101,31 +103,56 @@ object Apps {
 class Store(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("callmanager", Context.MODE_PRIVATE)
 
-    // ---------- PIN (hash + muối, không lưu PIN rõ) ----------
+    // ---------- PIN (PBKDF2 + muối, không lưu PIN rõ; khoá tạm khi nhập sai nhiều) ----------
     fun hasPin() = prefs.contains("pinHash")
-    fun setPin(pin: String) {
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        prefs.edit()
-            .putString("pinSalt", Base64.encodeToString(salt, Base64.NO_WRAP))
-            .putString("pinHash", hash(pin, salt)).apply()
-    }
+    fun setPin(pin: String) = setPinInternal("pin", pin)
     fun hasAdminPin() = prefs.contains("adminPinHash")
-    fun setAdminPin(pin: String) {
+    fun setAdminPin(pin: String) = setPinInternal("adminPin", pin)
+    private fun setPinInternal(prefix: String, pin: String) {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         prefs.edit()
-            .putString("adminPinSalt", Base64.encodeToString(salt, Base64.NO_WRAP))
-            .putString("adminPinHash", hash(pin, salt)).apply()
+            .putString(prefix + "Salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+            .putString(prefix + "Hash", pbkdf2(pin, salt, PIN_ITERATIONS))
+            .putInt(prefix + "Iter", PIN_ITERATIONS)
+            .remove(prefix + "Fails").remove(prefix + "LockUntil").apply()
     }
-    fun checkAdminPin(pin: String): Boolean {
-        val salt = Base64.decode(prefs.getString("adminPinSalt", "") ?: return false, Base64.NO_WRAP)
-        return MessageDigest.isEqual(hash(pin, salt).toByteArray(),
-            (prefs.getString("adminPinHash", "") ?: "").toByteArray())
+    /** Số giây còn bị khoá do nhập sai PIN (0 = không khoá). */
+    fun pinLockSeconds(admin: Boolean = false): Long {
+        val until = prefs.getLong((if (admin) "adminPin" else "pin") + "LockUntil", 0)
+        return ((until - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
     }
-    fun checkPin(pin: String): Boolean {
-        val salt = Base64.decode(prefs.getString("pinSalt", "") ?: return false, Base64.NO_WRAP)
-        return MessageDigest.isEqual(hash(pin, salt).toByteArray(), (prefs.getString("pinHash", "") ?: "").toByteArray())
+    fun checkPin(pin: String) = checkPinInternal("pin", pin)
+    fun checkAdminPin(pin: String) = checkPinInternal("adminPin", pin)
+    private fun checkPinInternal(prefix: String, pin: String): Boolean {
+        if (pinLockSeconds(prefix == "adminPin") > 0) return false
+        val saltB64 = prefs.getString(prefix + "Salt", "") ?: return false
+        if (saltB64.isEmpty()) return false
+        val salt = try { Base64.decode(saltB64, Base64.NO_WRAP) } catch (_: Exception) { return false }
+        val stored = prefs.getString(prefix + "Hash", "") ?: return false
+        val iter = prefs.getInt(prefix + "Iter", 0)
+        val ok = if (iter > 0) MessageDigest.isEqual(
+                pbkdf2(pin, salt, iter).toByteArray(), stored.toByteArray())
+            else MessageDigest.isEqual(legacyHash(pin, salt).toByteArray(), stored.toByteArray())
+        if (ok) {
+            prefs.edit().remove(prefix + "Fails").remove(prefix + "LockUntil").apply()
+            if (iter < PIN_ITERATIONS) setPinInternal(prefix, pin) // nâng cấp băm cũ
+        } else {
+            val fails = prefs.getInt(prefix + "Fails", 0) + 1
+            val edit = prefs.edit().putInt(prefix + "Fails", fails)
+            if (fails >= 5) {
+                val lockSec = minOf(900L, 30L shl minOf(5, (fails - 5) / 5))
+                edit.putLong(prefix + "LockUntil", System.currentTimeMillis() + lockSec * 1000)
+            }
+            edit.apply()
+        }
+        return ok
     }
-    private fun hash(pin: String, salt: ByteArray): String {
+    private fun pbkdf2(pin: String, salt: ByteArray, iterations: Int): String {
+        val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, 256)
+        val data = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        return Base64.encodeToString(data, Base64.NO_WRAP)
+    }
+    private fun legacyHash(pin: String, salt: ByteArray): String {
         var data = salt + pin.toByteArray(Charsets.UTF_8)
         repeat(20000) { data = MessageDigest.getInstance("SHA-256").digest(data) }
         return Base64.encodeToString(data, Base64.NO_WRAP)
@@ -135,6 +162,8 @@ class Store(private val ctx: Context) {
     fun getBool(k: String, def: Boolean) = prefs.getBoolean(k, def)
     fun setBool(k: String, v: Boolean) = prefs.edit().putBoolean(k, v).apply()
     fun getInt(k: String, def: Int) = prefs.getInt(k, def)
+    /** Bitrate MP3 hợp lệ: 32 (tiết kiệm) / 64 (mặc định) / 128 kbps. */
+    fun mp3Bitrate(): Int = getInt("mp3BitrateKbps", 64).let { if (it in intArrayOf(32, 64, 128)) it else 64 }
     fun setInt(k: String, v: Int) = prefs.edit().putInt(k, v).apply()
     fun getStr(k: String, def: String = "") = prefs.getString(k, def) ?: def
     fun setStr(k: String, v: String) = prefs.edit().putString(k, v).apply()
@@ -164,52 +193,105 @@ class Store(private val ctx: Context) {
     }
     fun deviceEmployee(): Employee? = employees().firstOrNull { it.id == deviceEmployeeId }
 
-    // ---------- Bản ghi ----------
-    fun records(): MutableList<CallRecord> {
-        val arr = JSONArray(getStr("records", "[]"))
-        val out = mutableListOf<CallRecord>()
-        for (i in 0 until arr.length()) out.add(CallRecord.fromJson(arr.getJSONObject(i)))
-        return out.sortedByDescending { it.startedAt }.toMutableList()
+    // ---------- Bản ghi (cache bộ nhớ: tránh parse JSON toàn bộ mỗi lần đọc/ghi) ----------
+    fun records(): MutableList<CallRecord> = synchronized(LOCK) {
+        ensureCache()
+        cachedRecords!!.map { it.copy() }.sortedByDescending { it.startedAt }.toMutableList()
     }
-    fun saveRecords(list: List<CallRecord>) {
-        val arr = JSONArray(); list.forEach { arr.put(it.toJson()) }
+    fun saveRecords(list: List<CallRecord>) = synchronized(LOCK) {
+        cachedRecords = list.map { it.copy() }.toMutableList()
+        persistRecords()
+    }
+    private fun ensureCache() {
+        if (cachedRecords != null) return
+        val arr = try { JSONArray(getStr("records", "[]")) } catch (_: Exception) { JSONArray() }
+        val out = mutableListOf<CallRecord>()
+        for (i in 0 until arr.length()) try { out.add(CallRecord.fromJson(arr.getJSONObject(i))) } catch (_: Exception) {}
+        cachedRecords = out
+    }
+    private fun persistRecords() {
+        val arr = JSONArray(); cachedRecords!!.forEach { arr.put(it.toJson()) }
         setStr("records", arr.toString())
     }
-    fun addRecord(r: CallRecord) { val l = records(); l.add(0, r); saveRecords(l) }
-    fun updateRecord(r: CallRecord) {
-        val l = records(); val i = l.indexOfFirst { it.id == r.id }
-        if (i >= 0) { l[i] = r; saveRecords(l) }
+    fun addRecord(r: CallRecord) = addRecords(listOf(r))
+    fun addRecords(newOnes: List<CallRecord>) {
+        if (newOnes.isEmpty()) return
+        synchronized(LOCK) {
+            ensureCache()
+            val known = cachedRecords!!.map { it.id }.toHashSet()
+            newOnes.filter { it.id !in known }.forEach { cachedRecords!!.add(0, it.copy()) }
+            persistRecords()
+        }
     }
-    fun deleteRecord(id: String) = saveRecords(records().filter { it.id != id })
+    fun updateRecord(r: CallRecord) = updateRecords(listOf(r))
+    fun updateRecords(list: List<CallRecord>) {
+        if (list.isEmpty()) return
+        synchronized(LOCK) {
+            ensureCache()
+            val byId = list.associateBy { it.id }
+            var changed = false
+            for (i in cachedRecords!!.indices) {
+                val upd = byId[cachedRecords!![i].id]
+                if (upd != null) { cachedRecords!![i] = upd.copy(); changed = true }
+            }
+            if (changed) persistRecords()
+        }
+    }
+    fun deleteRecord(id: String) = synchronized(LOCK) {
+        ensureCache()
+        if (cachedRecords!!.removeAll { it.id == id }) persistRecords()
+    }
     fun activeRecords() = records().filter { it.deletedAt == 0L }
     fun trashedRecords() = records().filter { it.deletedAt > 0 }
 
     fun recordingsDir(): File = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "recordings").apply { mkdirs() }
 
-    /** Xoá bản trên máy đã tải Drive quá số ngày giữ; không xoá bản chưa tải. Trả số file đã xoá. */
+    /** Dọn dung lượng: xoá bản trên máy đã tải Drive quá hạn giữ (cả MP4 lẫn MP3),
+     *  xoá hẳn thùng rác quá 30 ngày, xoá file mã hoá tạm mồ côi. Không xoá bản chưa tải. */
     fun cleanupRetention(): Int {
         val days = getInt("retentionDays", 30)
-        if (days <= 0) return 0
-        val cutoff = System.currentTimeMillis() - days.toLong() * 86400000L
+        val now = System.currentTimeMillis()
         var n = 0; val list = records(); var changed = false
+        val kept = mutableListOf<CallRecord>()
         for (r in list) {
-            if (r.uploadState == "uploaded" && r.uploadedAt in 1 until cutoff && !r.localDeleted && r.filePath.isNotEmpty()) {
-                val f = File(r.filePath); if (f.exists() && f.delete()) n++
+            if (r.deletedAt > 0 && now - r.deletedAt > 30L * 86400000L) {
+                listOf(r.filePath, r.mp3Path).filter { it.isNotEmpty() }.distinct()
+                    .forEach { val f = File(it); if (f.exists() && f.delete()) n++ }
+                changed = true; continue
+            }
+            if (days > 0 && r.uploadState == "uploaded" &&
+                r.uploadedAt in 1 until now - days.toLong() * 86400000L && !r.localDeleted) {
+                listOf(r.filePath, r.mp3Path).filter { it.isNotEmpty() }.distinct()
+                    .forEach { val f = File(it); if (f.exists() && f.delete()) n++ }
                 r.localDeleted = true; changed = true
             }
+            kept.add(r)
         }
-        if (changed) saveRecords(list)
+        // File .enc tạm còn sót khi tải máy chủ lỗi giữa chừng
+        try {
+            recordingsDir().listFiles()?.forEach { f ->
+                if (f.name.endsWith(".enc") && now - f.lastModified() > 86400000L && f.delete()) n++
+            }
+        } catch (_: Exception) {}
+        if (changed) saveRecords(kept)
         return n
+    }
+
+    companion object {
+        private const val PIN_ITERATIONS = 120000
+        private val LOCK = Any()
+        @Volatile private var cachedRecords: MutableList<CallRecord>? = null
     }
 }
 
 object Fmt {
-    private val dt = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN"))
-    private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-    private val month = SimpleDateFormat("yyyy-MM", Locale.US)
-    fun dateTime(ms: Long) = dt.format(Date(ms))
-    fun stamp(ms: Long) = stamp.format(Date(ms))
-    fun month(ms: Long) = month.format(Date(ms))
+    // SimpleDateFormat không an toàn đa luồng: mỗi luồng một bản riêng.
+    private val dt = ThreadLocal.withInitial { SimpleDateFormat("dd/MM/yyyy HH:mm", Locale("vi", "VN")) }
+    private val stampFmt = ThreadLocal.withInitial { SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US) }
+    private val monthFmt = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM", Locale.US) }
+    fun dateTime(ms: Long) = dt.get()!!.format(Date(ms))
+    fun stamp(ms: Long) = stampFmt.get()!!.format(Date(ms))
+    fun month(ms: Long) = monthFmt.get()!!.format(Date(ms))
     fun duration(sec: Long): String {
         val h = sec / 3600; val m = (sec % 3600) / 60; val s = sec % 60
         return if (h > 0) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
@@ -228,7 +310,8 @@ object Fmt {
     fun driveFileName(r: CallRecord): String {
         val who = r.contact.ifEmpty { r.number }.ifEmpty { "khong-ro" }
         val ext = if (r.kind == "video") "mp4" else "mp3"
-        return "${safeName(r.employeeName.ifEmpty { "nhan-vien" })}_${safeName(r.app)}_${safeName(who)}_${stamp(r.startedAt)}.$ext"
+        // Hậu tố mã ngắn tránh trùng tên khi hai cuộc gọi cùng giây/cùng khách.
+        return "${safeName(r.employeeName.ifEmpty { "nhan-vien" })}_${safeName(r.app)}_${safeName(who)}_${stamp(r.startedAt)}_${r.id.take(6)}.$ext"
     }
     fun noAccent(s: String): String = Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD)
         .replace(Regex("\\p{Mn}+"), "").replace('đ', 'd')

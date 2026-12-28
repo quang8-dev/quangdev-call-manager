@@ -108,6 +108,7 @@ func (s *Server) currentSession(r *http.Request) *session {
 	defer s.mu.Unlock()
 	sess := s.sessions[c.Value]
 	if sess == nil || time.Now().After(sess.expires) {
+		delete(s.sessions, c.Value)
 		return nil
 	}
 	return sess
@@ -128,7 +129,12 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *session {
 	return sess
 }
 func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request, sess *session) bool {
-	if r.Method == http.MethodPost && r.FormValue("csrf") != sess.csrf {
+	// Thao tác thay đổi trạng thái bắt buộc POST + CSRF (chặn CSRF qua GET).
+	if r.Method != http.MethodPost {
+		http.Error(w, "Chỉ dùng POST cho thao tác này.", http.StatusMethodNotAllowed)
+		return false
+	}
+	if r.FormValue("csrf") != sess.csrf {
 		http.Error(w, "Phiên không hợp lệ (CSRF). Tải lại trang rồi thử lại.", http.StatusForbidden)
 		return false
 	}
@@ -140,6 +146,11 @@ func csrfField(sess *session) string {
 func (s *Server) startSession(w http.ResponseWriter) {
 	tok := randHex(32)
 	s.mu.Lock()
+	for k, v := range s.sessions {
+		if time.Now().After(v.expires) {
+			delete(s.sessions, k)
+		}
+	}
 	s.sessions[tok] = &session{expires: time.Now().Add(12 * time.Hour), csrf: randHex(16)}
 	s.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{Name: "qd_session", Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 12 * 3600})
@@ -155,6 +166,7 @@ func (s *Server) webSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := ""
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		pw, pw2 := r.FormValue("password"), r.FormValue("password2")
 		if len(pw) < 8 {
 			msg = `<div class="err">Mật khẩu quản trị cần ít nhất 8 ký tự.</div>`
@@ -163,6 +175,11 @@ func (s *Server) webSetup(w http.ResponseWriter, r *http.Request) {
 		} else {
 			salt, hash := hashPassword(pw)
 			s.mu.Lock()
+			if s.db.Admin.Hash != "" { // request đồng thời đã đặt mật khẩu trước
+				s.mu.Unlock()
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				return
+			}
 			s.db.Admin = Admin{Salt: salt, Hash: hash, SetAt: nowMs()}
 			s.auditLocked("admin", "setup_password", "Đặt mật khẩu quản trị lần đầu", clientIP(r))
 			_ = s.saveLocked()
@@ -189,6 +206,7 @@ func (s *Server) webLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := ""
 	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		ip := clientIP(r)
 		s.mu.Lock()
 		fi := s.loginFail[ip]

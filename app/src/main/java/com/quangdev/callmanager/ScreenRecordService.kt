@@ -49,10 +49,15 @@ class ScreenRecordService : Service() {
         if (resultCode != Activity.RESULT_OK || data == null) { stopSelf(); return START_NOT_STICKY }
 
         RecorderService.ensureChannel(this)
-        startForeground(NOTIF_ID, notification(app),
-            if (Build.VERSION.SDK_INT >= 29)
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            else 0)
+        try {
+            startForeground(NOTIF_ID, notification(app),
+                if (Build.VERSION.SDK_INT >= 29)
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                else 0)
+        } catch (e: Throwable) {
+            try { CrashLog.write(this, "startForeground ScreenRecordService", e) } catch (_: Exception) {}
+            stopSelf(); return START_NOT_STICKY
+        }
 
         val store = Store(this)
         val emp = store.deviceEmployee()
@@ -66,7 +71,8 @@ class ScreenRecordService : Service() {
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         (getSystemService(WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(metrics)
-        val width = metrics.widthPixels.coerceAtMost(1080)
+        // 720p là đủ xem lại cuộc gọi video, nhẹ pin/dung lượng hơn 1080p nhiều.
+        val width = metrics.widthPixels.coerceAtMost(720).let { it - it % 2 }
         val height = (metrics.heightPixels * width / metrics.widthPixels).let { it - it % 2 }
         val density = metrics.densityDpi
 
@@ -78,9 +84,10 @@ class ScreenRecordService : Service() {
             mr.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             mr.setVideoSize(width, height)
-            mr.setVideoFrameRate(30)
-            mr.setVideoEncodingBitRate(4_000_000)
+            mr.setVideoFrameRate(24)
+            mr.setVideoEncodingBitRate(1_800_000)
             mr.setAudioSamplingRate(44100)
+            mr.setAudioEncodingBitRate(64_000)
             mr.setOutputFile(file.absolutePath)
             mr.prepare()
         } catch (e: Exception) {
@@ -142,22 +149,23 @@ class ScreenRecordService : Service() {
                 rec.filePath = ""; rec.fileSize = 0; rec.kind = "log"; rec.uploadState = "none"
                 rec.note = "Ghi hình quá ngắn hoặc bị Android dừng; chỉ lưu nhật ký."
             }
+            val store2 = Store(this)
+            store2.addRecord(rec)
             if (rec.kind == "video" && rec.filePath.isNotEmpty()) {
-                // Xuất thêm MP3 tiếng đi kèm từ video MP4.
+                // Xuất thêm MP3 tiếng đi kèm từ video MP4 (sau khi đã lưu bản ghi,
+                // tránh luồng chuyển đổi cập nhật trước khi bản ghi tồn tại).
                 val mp3 = File(File(rec.filePath).parentFile,
                     File(rec.filePath).nameWithoutExtension + ".mp3")
-                val store2 = Store(this)
-                val bitrate = store2.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                val bitrate = store2.mp3Bitrate()
                 Thread {
                     if (Mp3Convert.convertToMp3(this, File(rec.filePath), mp3, bitrate)) {
                         rec.mp3Path = mp3.absolutePath
                         rec.bitrateKbps = bitrate
                         store2.updateRecord(rec)
                     }
+                    if (rec.uploadState == "pending") DriveUploadJob.schedule(this)
                 }.start()
-            }
-            Store(this).addRecord(rec)
-            if (rec.uploadState == "pending") DriveUploadJob.schedule(this)
+            } else if (rec.uploadState == "pending") DriveUploadJob.schedule(this)
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

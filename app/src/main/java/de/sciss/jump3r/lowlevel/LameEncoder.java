@@ -126,7 +126,7 @@ public class LameEncoder {
 
 		id3.id3tag_init(gfp);
 		gfp.write_id3tag_automatic = false;
-		gfp.findReplayGain = true;
+		gfp.findReplayGain = false; // voice recording: off to save CPU/battery
 
 		int rc = lame.lame_init_params(gfp);
 		effSampleRate = gfp.out_samplerate;

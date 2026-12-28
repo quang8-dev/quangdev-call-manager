@@ -131,7 +131,9 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        if (unlocked && !expectReturn && store.getBool("autoLock", true)) unlocked = false
+        if (unlocked && !expectReturn && store.getBool("autoLock", true)) {
+            unlocked = false; adminUnlocked = false
+        }
     }
     override fun onResume() {
         super.onResume()
@@ -252,8 +254,11 @@ class MainActivity : Activity() {
                 p.length !in 4..8 || !p.all { it.isDigit() } -> toast("PIN phải là 4–8 chữ số")
                 first && p != confirmPin?.text.toString().trim() -> toast("Hai lần nhập PIN chưa khớp")
                 first -> { store.setPin(p); unlocked = true; afterUnlock() }
+                store.pinLockSeconds() > 0 ->
+                    toast("Nhập sai nhiều lần, thử lại sau ${store.pinLockSeconds()} giây")
                 store.checkPin(p) -> { unlocked = true; afterUnlock() }
-                else -> toast("Sai mã PIN")
+                else -> toast(if (store.pinLockSeconds() > 0)
+                    "Sai mã PIN. Đã khoá tạm ${store.pinLockSeconds()} giây" else "Sai mã PIN")
             }
         }.apply {
             background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(gold) }
@@ -278,11 +283,18 @@ class MainActivity : Activity() {
             }
         }
         try { DriveUploadJob.schedule(this) } catch (_: Exception) {}
+        // Việc nền khi mở khoá có giãn cách để khỏi tốn pin/dữ liệu mỗi lần mở app.
         io.execute {
-            try { RecorderService.syncCallLog(this) } catch (_: Throwable) {}
-            try { Alerts.runCheck(this) } catch (_: Throwable) {}
+            val now = System.currentTimeMillis()
+            fun due(key: String, everyMs: Long): Boolean {
+                val last = store.getStr(key).toLongOrNull() ?: 0
+                if (now - last < everyMs) return false
+                store.setStr(key, now.toString()); return true
+            }
+            try { if (due("lastCallLogSync", 3600000)) RecorderService.syncCallLog(this) } catch (_: Throwable) {}
+            try { if (due("lastAlertCheck", 3600000)) Alerts.runCheck(this) } catch (_: Throwable) {}
             try {
-                if (ServerSync.isConnected(store)) {
+                if (ServerSync.isConnected(store) && due("lastServerSync", 1800000)) {
                     ServerSync.heartbeat(this, store)
                     ServerSync.uploadPending(this, store)
                 }
@@ -306,7 +318,7 @@ class MainActivity : Activity() {
         }
         header.addView(tv("📞 QuangDev Call Manager", 20f, Color.WHITE, true))
         val emp = store.deviceEmployee()
-        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.5 nội bộ · ghi âm MP3",
+        header.addView(tv("Máy của: ${emp?.name ?: "chưa gán nhân viên"} · v0.6 nội bộ · ghi âm MP3",
             13f, Color.rgb(180, 200, 230)))
         root.addView(header)
 
@@ -449,7 +461,7 @@ class MainActivity : Activity() {
             store.getBool("autoLock", true)) { store.setBool("autoLock", it) })
         val srow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         srow.addView(btn("Đổi PIN") { changePinDialog() })
-        srow.addView(btn("Khóa ngay") { unlocked = false; showPin() })
+        srow.addView(btn("Khóa ngay") { unlocked = false; adminUnlocked = false; showPin() })
         sec.addView(srow)
         content.addView(sec)
     }
@@ -476,8 +488,9 @@ class MainActivity : Activity() {
         })
         val br = store.getInt("mp3BitrateKbps", 64)
         srow.addView(btn("MP3: $br kbps") {
-            choose("Chất lượng MP3", listOf("64 kbps (nhẹ, rõ tiếng nói)", "128 kbps (rõ hơn, file gấp đôi)")) { label ->
-                store.setInt("mp3BitrateKbps", if (label.startsWith("128")) 128 else 64)
+            choose("Chất lượng MP3", listOf("32 kbps (tiết kiệm nhất, tiếng nói)", "64 kbps (nhẹ, rõ tiếng nói)", "128 kbps (rõ hơn, file gấp đôi)")) { label ->
+                store.setInt("mp3BitrateKbps", when {
+                    label.startsWith("128") -> 128; label.startsWith("32") -> 32; else -> 64 })
                 toast("Đã lưu chất lượng MP3"); render()
             }
         })
@@ -577,7 +590,7 @@ class MainActivity : Activity() {
                 toast("Đang chuyển ${olds.size} bản ghi…")
                 io.execute {
                     var ok = 0
-                    val br2 = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                    val br2 = store.mp3Bitrate()
                     for (r in olds) {
                         val src = File(r.filePath)
                         val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
@@ -853,7 +866,7 @@ class MainActivity : Activity() {
                     io.execute {
                         val src = File(r.filePath)
                         val out = File(src.parentFile, src.nameWithoutExtension + ".mp3")
-                        val br = store.getInt("mp3BitrateKbps", 64).let { if (it == 128) 128 else 64 }
+                        val br = store.mp3Bitrate()
                         val ok = Mp3Convert.convertToMp3(this, src, out, br)
                         runOnUiThread {
                             if (ok) {
@@ -920,8 +933,11 @@ class MainActivity : Activity() {
                 }
                 AlertDialog.Builder(this).setTitle("Đang nghe lại")
                     .setMessage("${r.contact.ifEmpty { r.number }} · ${Fmt.duration(r.durationSec)}")
-                    .setPositiveButton("⏹ Dừng") { _, _ -> player?.stop() }
-                    .setOnDismissListener { try { player?.stop() } catch (_: Exception) {} }
+                    .setPositiveButton("⏹ Dừng") { _, _ -> try { player?.stop() } catch (_: Exception) {} }
+                    .setOnDismissListener {
+                        try { player?.stop() } catch (_: Exception) {}
+                        player?.release(); player = null
+                    }
                     .show()
             } catch (e: Exception) { toast("Không phát được: ${e.message}") }
         }
@@ -932,8 +948,8 @@ class MainActivity : Activity() {
         if (!file.exists()) { toast("File không còn trên máy"); return }
         io.execute {
             try {
-                val uri = saveToDownloads(Fmt.driveFileName(r),
-                    if (r.kind == "video") "video/mp4" else "audio/mpeg", file.readBytes())
+                val uri = saveFileToDownloads(Fmt.driveFileName(r),
+                    if (r.kind == "video") "video/mp4" else "audio/mpeg", file)
                 runOnUiThread {
                     val i = Intent(Intent.ACTION_SEND).apply {
                         type = if (r.kind == "video") "video/mp4" else "audio/mpeg"
@@ -949,6 +965,23 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Ghi file lớn vào Downloads theo dòng chảy, không nạp cả file vào RAM. */
+    private fun saveFileToDownloads(name: String, mime: String, file: File): Uri {
+        val uri = newDownloadUri(name, mime)
+        contentResolver.openOutputStream(uri)?.use { out ->
+            file.inputStream().use { it.copyTo(out, 64 * 1024) }
+        } ?: throw IllegalStateException("Không ghi được vào Downloads")
+        return uri
+    }
+    private fun newDownloadUri(name: String, mime: String): Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/QuangDevCallManager")
+        }
+        return contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("Không tạo được file trong Downloads")
+    }
     private fun saveToDownloads(name: String, mime: String, bytes: ByteArray): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -1096,8 +1129,12 @@ class MainActivity : Activity() {
         c.addView(btn("💾 Sao lưu toàn bộ bản ghi MP3 (zip)") {
             io.execute {
                 try {
-                    val bos = java.io.ByteArrayOutputStream()
-                    java.util.zip.ZipOutputStream(bos).use { zip ->
+                    val uri = newDownloadUri(
+                        "sao-luu-call-manager-${Fmt.stamp(System.currentTimeMillis())}.zip",
+                        "application/zip")
+                    val outStream = contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Không ghi được vào Downloads")
+                    java.util.zip.ZipOutputStream(outStream).use { zip ->
                         for (r in store.activeRecords()) {
                             val f = when {
                                 r.mp3Path.isNotEmpty() && File(r.mp3Path).exists() -> File(r.mp3Path)
@@ -1113,9 +1150,6 @@ class MainActivity : Activity() {
                         zip.write(Report.csv(store.activeRecords()).toByteArray(Charsets.UTF_8))
                         zip.closeEntry()
                     }
-                    val uri = saveToDownloads(
-                        "sao-luu-call-manager-${Fmt.stamp(System.currentTimeMillis())}.zip",
-                        "application/zip", bos.toByteArray())
                     runOnUiThread {
                         toast("Đã lưu zip sao lưu vào Downloads, chia sẻ sang thư mục mạng/Drive được")
                         val i = Intent(Intent.ACTION_SEND).apply {

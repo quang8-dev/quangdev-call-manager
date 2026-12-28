@@ -1,6 +1,6 @@
-# Bắt đầu ở đây — QuangDev Call Manager v0.1
+# Bắt đầu ở đây — QuangDev Call Manager v0.6
 
-1. Cài `QuangDevCallManager-v0.1.apk` trên điện thoại nhân viên (Android 8.0+).
+1. Cài `QuangDevCallManager-v0.6.apk` trên điện thoại nhân viên (Android 8.0+).
 2. Mở app, đặt mã PIN quản trị.
 3. Mục Nhân viên: thêm nhân viên, gán máy này cho đúng người.
 4. Tổng quan → Cấp quyền: cấp Micro, Điện thoại, Nhật ký, Thông báo, Đọc thông báo,

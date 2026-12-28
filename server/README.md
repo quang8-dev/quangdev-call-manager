@@ -1,4 +1,4 @@
-# QuangDev Call Server v0.5 — Hướng dẫn triển khai
+# QuangDev Call Server v0.6 — Hướng dẫn triển khai
 
 Máy chủ quản lý tập trung cho **QuangDev Call Manager** (app Android ghi âm cuộc gọi nhân viên).
 Một file chạy duy nhất, không cần cài thêm phần mềm hay cơ sở dữ liệu:
@@ -21,7 +21,7 @@ data/
 
 ## 1. Chạy thử trên máy này (localhost)
 
-1. Giải nén gói `QuangDevCallServer-v0.5.zip` vào một thư mục, ví dụ `D:\QuangDevCallServer\`.
+1. Giải nén gói `QuangDevCallServer-v0.6.zip` vào một thư mục, ví dụ `D:\QuangDevCallServer\`.
 2. Nhấn đúp `QuangDevCallServer.exe` (Windows) hoặc chạy `./QuangDevCallServer-linux` (Linux).
    Cửa sổ đen hiện dòng `nghe tại http://127.0.0.1:8765` — **đừng đóng cửa sổ này** khi đang dùng.
 3. Mở trình duyệt vào <http://127.0.0.1:8765> → lần đầu máy chủ yêu cầu **đặt mật khẩu quản trị**
@@ -159,7 +159,7 @@ Base: địa chỉ máy chủ, ví dụ `https://call.congty.vn`. Mọi phản h
    - `GET /api/v1/sync?since=<epochMs>` → danh sách bản ghi máy này đã lên máy chủ.
 4. Token bị thu hồi/sai → HTTP 401, app cần báo nhân viên xin mã kết nối mới.
 
-## 9. Giới hạn đã biết (v0.5)
+## 9. Giới hạn đã biết (v0.6)
 
 - Dữ liệu JSON một file: phù hợp đội nhỏ/vừa (hàng nghìn–chục nghìn bản ghi). Đội rất lớn nên
   nâng cấp SQLite/PostgreSQL ở bản sau.

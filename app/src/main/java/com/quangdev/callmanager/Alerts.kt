@@ -21,7 +21,7 @@ object Audit {
                 put("at", System.currentTimeMillis()); put("action", action); put("detail", detail)
                 put("employee", store.deviceEmployee()?.name ?: "")
             })
-            while (arr.length() > 1000) arr.remove(0)
+            while (arr.length() > 500) arr.remove(0)
             store.setStr("auditLog", arr.toString())
         } catch (_: Throwable) {}
     }
@@ -49,12 +49,13 @@ object Alerts {
         val lastCall = records.maxOfOrNull { it.startedAt } ?: 0
         if (idleHours > 0 && lastCall > 0 && now - lastCall > idleHours * 3600000L)
             problems.add("⏰ $emp: đã ${((now - lastCall) / 3600000)} giờ không có cuộc gọi nào")
+        val lastOutgoing = HashMap<String, Long>()
+        for (r in records) if (r.direction == "Đi") {
+            val k = Crm.normalizePhone(r.number)
+            if (r.startedAt > (lastOutgoing[k] ?: 0)) lastOutgoing[k] = r.startedAt
+        }
         val missed = records.filter { it.direction == "Nhỡ" && now - it.startedAt < 86400000 }
-            .filter { m ->
-                records.none { it.startedAt > m.startedAt &&
-                    Crm.normalizePhone(it.number) == Crm.normalizePhone(m.number) &&
-                    it.direction == "Đi" }
-            }
+            .filter { m -> (lastOutgoing[Crm.normalizePhone(m.number)] ?: 0) <= m.startedAt }
         if (missed.isNotEmpty())
             problems.add("📞 $emp: ${missed.size} cuộc gọi nhỡ hôm nay chưa gọi lại (" +
                 missed.take(3).joinToString(", ") { it.contact.ifEmpty { it.number } } + ")")
@@ -82,6 +83,7 @@ object Alerts {
         val url = "https://api.telegram.org/bot$token/sendMessage"
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.requestMethod = "POST"
+        conn.connectTimeout = 15000; conn.readTimeout = 30000
         conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
         conn.doOutput = true
         val body = "chat_id=${URLEncoder.encode(chatId, "UTF-8")}" +
@@ -102,7 +104,8 @@ object Alerts {
         val to = store.getStr("alertEmailTo").trim()
         if (user.isEmpty() || pass.isEmpty() || to.isEmpty())
             throw IllegalStateException("Chưa nhập đủ SMTP/email nhận cảnh báo")
-        val socket = SSLSocketFactory.getDefault().createSocket(host, port)
+        val socket = SSLSocketFactory.getDefault().createSocket()
+        socket.connect(java.net.InetSocketAddress(host, port), 15000)
         socket.soTimeout = 20000
         val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
         val writer = socket.getOutputStream().bufferedWriter()

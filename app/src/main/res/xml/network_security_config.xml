@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Máy chủ tập trung/AI trung gian có thể chạy trong mạng nội bộ qua HTTP.
+     Chỉ nên dùng HTTP trong LAN tin cậy; qua Internet hãy dùng HTTPS. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
